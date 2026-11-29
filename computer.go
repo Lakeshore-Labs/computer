@@ -187,6 +187,7 @@ type Computer struct {
 	// opened are the host directories among the mounts by guest, opened by New or Mount and closed by Unmount or Close.
 	opened  map[string]io.Closer
 	live    *gbfs.MountableFS // the mount table of the session, which Mount and Unmount change
+	closed  bool              // set by Close, after which Mount is refused
 	listed  [sha256.Size]byte // the tools the session was built from
 	written [sha256.Size]byte // the tools the Python package was last written from
 	session *gbash.Session
@@ -266,6 +267,9 @@ func (c *Computer) Mount(m Mount) error {
 	m.Guest = guestOf(m.Guest)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.closed {
+		return errors.New("computer: closed")
+	}
 	if m.Guest == "/" {
 		return errors.New("computer: cannot mount at /")
 	}
@@ -290,7 +294,9 @@ func (c *Computer) Mount(m Mount) error {
 
 // Unmount removes the mount at guest from the computer as it runs, and closes the host directory it opened for it.
 // The computer's own /tmp and Python's directories, and a mount inside or around another, stay. A guest that is not
-// mounted is os.ErrNotExist.
+// mounted is os.ErrNotExist. A shell left in the mount is moved to WorkDir, where the next command starts; a command
+// running inside the mount at that instant may make the unmount fail as busy. A command already running keeps the
+// access it had until it ends, so a host revoking access removes the backing storage's credentials as well.
 func (c *Computer) Unmount(guest string) error {
 	guest = guestOf(guest)
 	c.mu.Lock()
@@ -304,6 +310,16 @@ func (c *Computer) Unmount(guest string) error {
 	around := slices.ContainsFunc(mounts, func(m Mount) bool { return strings.HasPrefix(m.Guest, guest+"/") })
 	if guest == "/tmp" || c.cfg.Python != nil && (guest == pythonLib || guest == pythonSite) || inside || around {
 		return fmt.Errorf("computer: %s cannot be unmounted", guest)
+	}
+	within := func(name string) bool { return name == guest || strings.HasPrefix(name, guest+"/") }
+	if c.live != nil && within(c.live.Getwd()) {
+		if err := c.session.FileSystem().Chdir(c.cfg.WorkDir); err != nil {
+			return err
+		}
+	}
+	if within(c.env["PWD"]) {
+		c.env = maps.Clone(c.env)
+		c.env["PWD"] = c.cfg.WorkDir
 	}
 	if c.live != nil {
 		if err := c.live.Unmount(guest); err != nil {
@@ -365,6 +381,7 @@ func (c *Computer) Mounts() []Mount { return slices.Clone(*c.mounts.Load()) }
 func (c *Computer) Close() error {
 	var err error
 	c.mu.Lock()
+	c.closed = true
 	for guest := range c.opened {
 		err = errors.Join(err, c.close(guest))
 	}

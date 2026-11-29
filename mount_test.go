@@ -193,3 +193,36 @@ func TestAMountAddedIsKeptWhenTheToolsChange(t *testing.T) {
 		t.Errorf("got %q", got)
 	}
 }
+
+// A drive the shell has moved into is unmounted all the same: the shell is moved to WorkDir, where the next command
+// runs, and the drive is gone.
+func TestADriveTheShellIsInIsUnmounted(t *testing.T) {
+	c := newComputer(t, Config{})
+	if err := c.Mount(Mount{Guest: "/mnt/drive", FS: drive(t)}); err != nil {
+		t.Fatal(err)
+	}
+	run(t, c, "cd /mnt/drive")
+	if got := run(t, c, "pwd && ls"); got != "/mnt/drive\na.txt" {
+		t.Fatalf("the shell is not in the drive: %q", got)
+	}
+	if err := c.Unmount("/mnt/drive"); err != nil {
+		t.Fatal(err)
+	}
+	if got := run(t, c, "pwd; test -e /mnt/drive/a.txt && echo there || echo gone"); got != "/home/user\ngone" {
+		t.Errorf("after the unmount the shell saw %q", got)
+	}
+}
+
+// After Close a computer takes no mount: a host directory opened then would be closed by nothing.
+func TestAClosedComputerRefusesAMount(t *testing.T) {
+	c := newComputer(t, Config{})
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Mount(Mount{Guest: "/mnt/drive", Host: t.TempDir()}); err == nil {
+		t.Error("a closed computer took a mount")
+	}
+	if slices.ContainsFunc(c.Mounts(), func(m Mount) bool { return m.Guest == "/mnt/drive" }) {
+		t.Errorf("Mounts has /mnt/drive: %v", c.Mounts())
+	}
+}
