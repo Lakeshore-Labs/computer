@@ -593,3 +593,10 @@ print(db.execute("select count(*) from n").fetchone()[0])'`); got != "1" {
 		t.Errorf("the next program's write: %q", got)
 	}
 }
+
+func TestTheComputerHasTheNameUserAndGroupItIsGiven(t *testing.T) {
+	c := newComputer(t, Config{Hostname: "app.example.com", User: "member@example.com", Group: "example"})
+	if got := run(t, c, `echo "$(hostname) $HOSTNAME $(uname -n) $HOME"; touch f; stat -c "%U %G" f; id -gn`); got != "app.example.com app.example.com app.example.com /home/member@example.com\nmember@example.com example\nexample" {
+		t.Errorf("got %q", got)
+	}
+}
