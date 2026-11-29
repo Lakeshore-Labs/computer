@@ -180,7 +180,8 @@ type Computer struct {
 	site string // a host directory: the generated Python package, rewritten when the tools change
 	tmp  string // a host directory mounted at /tmp when the caller mounts none, removed by Close
 
-	mu sync.Mutex
+	mu     sync.Mutex
+	closed bool // set by Close
 	// opened are the host directories among the mounts, opened by New or Mount and closed by Unmount or Close.
 	opened  []*files.Root
 	listed  [sha256.Size]byte // the tools the session was built from
@@ -309,9 +310,13 @@ func (c *Computer) Mount(m Mount) error {
 	refused := func(err error) error { return &fs.PathError{Op: "mount", Path: m.Guest, Err: err} }
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if m.Guest == "/" || c.own(m.Guest) {
+	switch {
+	case c.closed:
+		return refused(errClosed)
+	case m.Guest == "/":
 		return refused(errors.New("the computer's own"))
 	}
+	// The computer's own mounts are always there, so this refuses them too.
 	if slices.ContainsFunc(c.cfg.Mounts, func(o Mount) bool { return o.Guest == m.Guest }) {
 		return refused(fs.ErrExist)
 	}
@@ -357,7 +362,10 @@ func (c *Computer) Unmount(guest string) error {
 	refused := func(err error) error { return &fs.PathError{Op: "unmount", Path: guest, Err: err} }
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.own(guest) {
+	switch {
+	case c.closed:
+		return refused(errClosed)
+	case c.own(guest):
 		return refused(errors.New("the computer's own"))
 	}
 	i := slices.IndexFunc(c.cfg.Mounts, func(m Mount) bool { return m.Guest == guest })
@@ -382,6 +390,9 @@ func (c *Computer) Unmount(guest string) error {
 	return nil
 }
 
+// errClosed is what Mount and Unmount return after Close: a host directory opened then would be closed by nothing.
+var errClosed = errors.New("the computer is closed")
+
 // own reports whether guest is one of the computer's own mounts.
 func (c *Computer) own(guest string) bool {
 	return guest == "/tmp" || c.cfg.Python != nil && (guest == pythonLib || guest == pythonSite)
@@ -399,10 +410,12 @@ func (c *Computer) remake() error {
 	return c.newSession(context.Background(), c.listing)
 }
 
-// Close removes what the computer keeps on the host. The caller's mounts are the caller's and stay.
+// Close removes what the computer keeps on the host. The caller's mounts are the caller's and stay. After it, Mount
+// and Unmount return an error.
 func (c *Computer) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.closed = true
 	var err error
 	for _, dir := range c.opened {
 		err = errors.Join(err, dir.Close())

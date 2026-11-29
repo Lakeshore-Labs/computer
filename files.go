@@ -17,18 +17,20 @@ import (
 // where every program sees it, and a file may grow no larger than the shell lets one. A relative name is taken
 // from the computer's WorkDir. It is asked for again at each use, since the session is a new one when the tools
 // change; the tools are listed only when there is no session yet, so a file is not kept waiting on an MCP server.
+// The session and its policy are read under one lock, so a Mount or Unmount cannot pair one session's files with
+// another's policy.
 func (c *Computer) files(ctx context.Context) (*ruled, error) {
 	c.mu.Lock()
-	s := c.session
+	made := c.session != nil
 	c.mu.Unlock()
-	if s == nil {
-		var err error
-		if s, err = c.Session(ctx); err != nil {
+	if !made {
+		if _, err := c.Session(ctx); err != nil {
 			return nil, err
 		}
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	s := c.session
 	return &ruled{FileSystem: s.FileSystem(), policy: c.policy, maxFileBytes: s.Limits().MaxFileBytes, dir: c.cfg.WorkDir}, nil
 }
 
