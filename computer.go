@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Lakeshore-Labs/computer/files"
@@ -178,10 +179,14 @@ type Computer struct {
 	cfg  Config
 	site string // a host directory: the generated Python package, rewritten when the tools change
 	tmp  string // a host directory mounted at /tmp when the caller mounts none, removed by Close
-	// opened are the host directories among the mounts, opened by New and closed by Close.
-	opened []io.Closer
+	// mounts is every directory the computer mounts, replaced whole by Mount and Unmount. What uses the mounts reads
+	// it at the moment of use: the shell's policy, python3 and a session made later.
+	mounts atomic.Pointer[[]Mount]
 
-	mu      sync.Mutex
+	mu sync.Mutex
+	// opened are the host directories among the mounts by guest, opened by New or Mount and closed by Unmount or Close.
+	opened  map[string]io.Closer
+	live    *gbfs.MountableFS // the mount table of the session, which Mount and Unmount change
 	listed  [sha256.Size]byte // the tools the session was built from
 	written [sha256.Size]byte // the tools the Python package was last written from
 	session *gbash.Session
@@ -194,7 +199,7 @@ type Computer struct {
 
 // New makes a computer. Close it to free what it holds on the host.
 func New(cfg Config) (_ *Computer, err error) {
-	c := &Computer{cfg: cfg}
+	c := &Computer{cfg: cfg, opened: map[string]io.Closer{}}
 	defer func() { // what was made before an error is removed
 		if err != nil {
 			err = errors.Join(err, c.Close())
@@ -203,35 +208,31 @@ func New(cfg Config) (_ *Computer, err error) {
 	if c.site, err = os.MkdirTemp("", "computer-python"); err != nil {
 		return nil, err
 	}
-	c.cfg.Mounts = slices.Clone(cfg.Mounts)
-	for i, m := range c.cfg.Mounts {
-		c.cfg.Mounts[i].Guest = path.Clean("/" + strings.TrimSpace(m.Guest)) // as gbash cleans a mount point
+	mounts := slices.Clone(cfg.Mounts)
+	for i, m := range mounts {
+		mounts[i].Guest = guestOf(m.Guest)
 	}
-	if !slices.ContainsFunc(c.cfg.Mounts, func(m Mount) bool { return m.Guest == "/tmp" }) {
+	if !slices.ContainsFunc(mounts, func(m Mount) bool { return m.Guest == "/tmp" }) {
 		if c.tmp, err = os.MkdirTemp("", "computer-tmp"); err != nil {
 			return nil, err
 		}
-		c.cfg.Mounts = append(c.cfg.Mounts, Mount{Guest: "/tmp", Host: c.tmp})
+		mounts = append(mounts, Mount{Guest: "/tmp", Host: c.tmp})
 	}
 	if cfg.Python != nil {
-		c.cfg.Mounts = append(c.cfg.Mounts, Mount{Guest: pythonLib, Host: filepath.Join(cfg.Python.dir, "lib"), ReadOnly: true},
+		mounts = append(mounts, Mount{Guest: pythonLib, Host: filepath.Join(cfg.Python.dir, "lib"), ReadOnly: true},
 			Mount{Guest: pythonSite, Host: c.site, ReadOnly: true})
 	}
 	// Each host directory is opened once, so that the shell and every program are given the one filesystem.
-	for i, m := range c.cfg.Mounts {
-		if m.FS != nil {
-			continue
-		}
-		dir, err := files.Dir(m.Host)
-		if err != nil {
+	for i := range mounts {
+		if err := c.open(&mounts[i]); err != nil {
 			return nil, err
 		}
-		c.cfg.Mounts[i].FS, c.opened = dir, append(c.opened, dir)
 	}
+	c.mounts.Store(&mounts)
 	// A mount inside another is on a folder of it, which must be there, as an operating system's mount point is:
 	// a program lists the outer directory itself, and would not see a mount the shell shows.
-	for _, m := range c.cfg.Mounts {
-		outer, ok := outerOf(m, c.cfg.Mounts)
+	for _, m := range mounts {
+		outer, ok := outerOf(m, mounts)
 		if !ok {
 			continue
 		}
@@ -240,6 +241,88 @@ func New(cfg Config) (_ *Computer, err error) {
 		}
 	}
 	return c, nil
+}
+
+// guestOf is a mount's path cleaned as gbash cleans a mount point.
+func guestOf(guest string) string { return path.Clean("/" + strings.TrimSpace(guest)) }
+
+// open opens m's host directory when m has no FS, and keeps it to be closed.
+func (c *Computer) open(m *Mount) error {
+	if m.FS != nil {
+		return nil
+	}
+	dir, err := files.Dir(m.Host)
+	if err != nil {
+		return err
+	}
+	m.FS, c.opened[m.Guest] = dir, dir
+	return nil
+}
+
+// Mount adds m to the computer as it runs: the next command, python3 and the file tools see it, and the shell's
+// working directory and variables are as they were. A mount is refused at /, where one is, inside one or around
+// one: gbash mounts only on its base filesystem, and the computer's own mounts are not to be hidden.
+func (c *Computer) Mount(m Mount) error {
+	m.Guest = guestOf(m.Guest)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if m.Guest == "/" {
+		return errors.New("computer: cannot mount at /")
+	}
+	mounts := *c.mounts.Load()
+	for _, o := range mounts {
+		if o.Guest == m.Guest || strings.HasPrefix(m.Guest, o.Guest+"/") || strings.HasPrefix(o.Guest, m.Guest+"/") {
+			return fmt.Errorf("computer: cannot mount at %s, where %s is mounted", m.Guest, o.Guest)
+		}
+	}
+	if err := c.open(&m); err != nil {
+		return err
+	}
+	if c.live != nil {
+		if err := c.live.Mount(m.Guest, &shellFS{fs: m.FS, readOnly: m.ReadOnly, cwd: "/"}); err != nil {
+			return errors.Join(err, c.close(m.Guest))
+		}
+	}
+	mounts = append(slices.Clip(mounts), m)
+	c.mounts.Store(&mounts)
+	return nil
+}
+
+// Unmount removes the mount at guest from the computer as it runs, and closes the host directory it opened for it.
+// The computer's own /tmp and Python's directories, and a mount inside or around another, stay. A guest that is not
+// mounted is os.ErrNotExist.
+func (c *Computer) Unmount(guest string) error {
+	guest = guestOf(guest)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	mounts := *c.mounts.Load()
+	i := slices.IndexFunc(mounts, func(m Mount) bool { return m.Guest == guest })
+	if i < 0 {
+		return &os.PathError{Op: "unmount", Path: guest, Err: os.ErrNotExist}
+	}
+	_, inside := outerOf(mounts[i], mounts)
+	around := slices.ContainsFunc(mounts, func(m Mount) bool { return strings.HasPrefix(m.Guest, guest+"/") })
+	if guest == "/tmp" || c.cfg.Python != nil && (guest == pythonLib || guest == pythonSite) || inside || around {
+		return fmt.Errorf("computer: %s cannot be unmounted", guest)
+	}
+	if c.live != nil {
+		if err := c.live.Unmount(guest); err != nil {
+			return err
+		}
+	}
+	mounts = slices.Delete(slices.Clone(mounts), i, i+1)
+	c.mounts.Store(&mounts)
+	return c.close(guest)
+}
+
+// close closes the host directory opened for guest, if one was.
+func (c *Computer) close(guest string) error {
+	dir, ok := c.opened[guest]
+	if !ok {
+		return nil
+	}
+	delete(c.opened, guest)
+	return dir.Close()
 }
 
 // mountOf is the mount name is in: the nearest one around it.
@@ -276,14 +359,16 @@ func shellMounts(mounts []Mount, at string) []gbfs.MountConfig {
 }
 
 // Mounts is every directory the computer mounts, the caller's and its own.
-func (c *Computer) Mounts() []Mount { return c.cfg.Mounts }
+func (c *Computer) Mounts() []Mount { return slices.Clone(*c.mounts.Load()) }
 
 // Close removes what the computer keeps on the host. The caller's mounts are the caller's and stay.
 func (c *Computer) Close() error {
 	var err error
-	for _, dir := range c.opened {
-		err = errors.Join(err, dir.Close())
+	c.mu.Lock()
+	for guest := range c.opened {
+		err = errors.Join(err, c.close(guest))
 	}
+	c.mu.Unlock()
 	err = errors.Join(err, os.RemoveAll(c.site))
 	if c.tmp != "" {
 		err = errors.Join(err, os.RemoveAll(c.tmp))
@@ -340,7 +425,8 @@ func (c *Computer) Session(ctx context.Context) (*gbash.Session, error) {
 		return nil, err
 	}
 	if sum := digest(listed); c.session == nil || sum != c.listed {
-		opts, err := c.options(listed)
+		var made atomic.Pointer[gbfs.MountableFS]
+		opts, err := c.options(listed, &made)
 		if err != nil {
 			return nil, err
 		}
@@ -352,7 +438,9 @@ func (c *Computer) Session(ctx context.Context) (*gbash.Session, error) {
 		if err != nil {
 			return nil, err
 		}
-		c.session, c.runtime, c.listed = s, rt, sum
+		// The session's first filesystem is its own; gbash's Session.FileSystem() wraps it and does not give its mount
+		// table, so the computer keeps the one its factory made.
+		c.session, c.runtime, c.listed, c.live = s, rt, sum, made.Load()
 	}
 	return c.session, nil
 }
@@ -405,16 +493,16 @@ func (c *Computer) Options(ctx context.Context) ([]gbash.Option, error) {
 	if err != nil {
 		return nil, err
 	}
-	return c.options(listed)
+	return c.options(listed, nil)
 }
 
-func (c *Computer) options(listed []tools.Tool) ([]gbash.Option, error) {
+// options is the computer as gbash options. The first filesystem their factory makes is put in made, when not nil.
+func (c *Computer) options(listed []tools.Tool, made *atomic.Pointer[gbfs.MountableFS]) ([]gbash.Option, error) {
 	registry := gbash.DefaultRegistry()
 	// gbash's optional commands, except its python (a subset, and native code) and its nodejs (not yet safe).
 	if err := errors.Join(awk.Register(registry), htmltomarkdown.Register(registry), jq.Register(registry), sqlite3.Register(registry), yq.Register(registry)); err != nil {
 		return nil, err
 	}
-	mounts := c.cfg.Mounts
 	custom := c.cfg.Commands
 	if c.cfg.Python != nil {
 		if sum := digest(listed); sum != c.written {
@@ -423,7 +511,7 @@ func (c *Computer) options(listed []tools.Tool) ([]gbash.Option, error) {
 			}
 			c.written = sum
 		}
-		custom = append(custom[:len(custom):len(custom)], c.python("python3", mounts), c.python("python", mounts))
+		custom = append(custom[:len(custom):len(custom)], c.python("python3"), c.python("python"))
 	}
 	for _, cmd := range custom {
 		if err := registry.Register(cmd); err != nil {
@@ -449,16 +537,20 @@ func (c *Computer) options(listed []tools.Tool) ([]gbash.Option, error) {
 		names = append(names, name)
 	}
 	c.calling, c.modules = names, tools.Modules(sorted)
-	writable := []string{"/dev/null"} // gbash's own device, which a redirect to nowhere writes
-	for _, m := range mounts {
-		if !m.ReadOnly {
-			writable = append(writable, m.Guest)
-		}
-	}
 	// Outside the mounts gbash keeps files in memory, where a program run as WebAssembly cannot see them. The
-	// shell may write only where every program sees the result.
-	writes := readOnlyMounts{policy.NewStatic(&policy.Config{ReadRoots: []string{"/"}, WriteRoots: writable, SymlinkMode: policy.SymlinkDeny, Limits: limits}), mounts}
-	opts := []gbash.Option{gbash.WithPolicy(writes), gbash.WithRegistry(registry), gbash.WithBaseEnv(c.baseEnv()), gbash.WithFileSystem(gbash.MountableFileSystem(gbash.MountableFileSystemOptions{Mounts: shellMounts(mounts, ""), WorkingDir: c.cfg.WorkDir}))}
+	// shell may write only where every program sees the result: in a writable mount, which readOnlyMounts decides,
+	// and gbash's own device, which a redirect to nowhere writes.
+	writes := readOnlyMounts{policy.NewStatic(&policy.Config{ReadRoots: []string{"/"}, WriteRoots: []string{"/dev/null"}, SymlinkMode: policy.SymlinkDeny, Limits: limits}), &c.mounts}
+	// Each session is made over the mounts as they are then.
+	filesystem := gbash.MountableFileSystem(gbash.MountableFileSystemOptions{WorkingDir: c.cfg.WorkDir})
+	filesystem.Factory = gbfs.FactoryFunc(func(ctx context.Context) (gbfs.FileSystem, error) {
+		fsys, err := gbfs.Mountable(gbfs.MountableOptions{Mounts: shellMounts(*c.mounts.Load(), "")}).New(ctx)
+		if live, ok := fsys.(*gbfs.MountableFS); ok && made != nil {
+			made.CompareAndSwap(nil, live)
+		}
+		return fsys, err
+	})
+	opts := []gbash.Option{gbash.WithPolicy(writes), gbash.WithRegistry(registry), gbash.WithBaseEnv(c.baseEnv()), gbash.WithFileSystem(filesystem)}
 	opts = append(opts, c.cfg.Options...)
 	var built gbash.Config // what the embedder's options leave as the policy
 	for _, option := range opts {
@@ -468,19 +560,21 @@ func (c *Computer) options(listed []tools.Tool) ([]gbash.Option, error) {
 	return opts, nil
 }
 
-// readOnlyMounts is the shell's policy, which refuses a change in a read-only mount and says why. A path is in the
-// nearest mount around it, so a read-only mount inside a writable one is refused here, where the policy beneath,
-// which knows the writable one's root, would allow it.
+// readOnlyMounts is the shell's policy for a change, from the mounts as they are at the moment: a change in a writable
+// mount is allowed, one in a read-only mount refused, and says why. A path is in the nearest mount around it, so a
+// read-only mount inside a writable one is refused. A path in no mount is the policy beneath's to decide.
 type readOnlyMounts struct {
 	policy.Policy
-	mounts []Mount
+	mounts *atomic.Pointer[[]Mount]
 }
 
 func (p readOnlyMounts) AllowPath(ctx context.Context, action policy.FileAction, target string) error {
 	switch action {
 	case policy.FileActionWrite, policy.FileActionMkdir, policy.FileActionRemove, policy.FileActionRename:
-		if m, _ := mountOf(path.Clean("/"+target), p.mounts); m.ReadOnly {
+		if m, ok := mountOf(path.Clean("/"+target), *p.mounts.Load()); m.ReadOnly {
 			return &policy.DeniedError{Subject: fmt.Sprintf("%s %q", action, path.Clean("/"+target)), Reason: "read-only file system"}
+		} else if ok {
+			return nil
 		}
 	}
 	return p.Policy.AllowPath(ctx, action, target)
@@ -528,7 +622,7 @@ func (c *Computer) About(toolCommands, toolModules []string) string {
 }
 
 // python is CPython as the command name.
-func (c *Computer) python(name string, mounts []Mount) commands.Command {
+func (c *Computer) python(name string) commands.Command {
 	return commands.DefineCommand(name, func(ctx context.Context, inv *commands.Invocation) error {
 		env := map[string]string{}
 		for k, v := range inv.Env {
@@ -554,7 +648,7 @@ func (c *Computer) python(name string, mounts []Mount) commands.Command {
 			Stdin: stdin, Stdout: inv.Stdout, Stderr: inv.Stderr,
 			// matplotlib's data is mounted inside the zip at pythonLib, which wazero allows and the shell's own
 			// mounts do not, so only Python sees it.
-			Dirs: append(mounts[:len(mounts):len(mounts)], Mount{Guest: pythonMpl, Host: filepath.Join(c.cfg.Python.dir, "mpl-data"), ReadOnly: true}),
+			Dirs: append(c.Mounts(), Mount{Guest: pythonMpl, Host: filepath.Join(c.cfg.Python.dir, "mpl-data"), ReadOnly: true}),
 		})
 		if err != nil {
 			return commands.Exitf(inv, code, "%s: %v", name, err)
