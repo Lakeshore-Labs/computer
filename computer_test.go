@@ -560,3 +560,36 @@ python3 -c 'import matplotlib; print(matplotlib.rcParams["lines.linewidth"])'`)
 		t.Errorf("got %q", got)
 	}
 }
+
+// A program stopped while it writes to a database holds SQLite's lock on it, which ends with the program.
+func TestASQLiteWriteStoppedPartwayLeavesTheDatabaseUnlocked(t *testing.T) {
+	c := newComputer(t, Config{Python: python(t)})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = c.shell(ctx, &gbash.ExecutionRequest{Script: `python3 -c '
+import sqlite3
+db = sqlite3.connect("app.db")
+db.execute("create table n(x)")
+db.execute("insert into n values (1)")
+open("held", "w").close()
+while True: pass'`})
+	}()
+	for run(t, c, "test -e held && echo held || true") == "" {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if got := run(t, c, "ls -d app.db.lock"); got != "app.db.lock" {
+		t.Fatalf("the lock while the program runs: %q", got)
+	}
+	cancel()
+	<-done
+	if got := run(t, c, `python3 -c '
+import sqlite3
+db = sqlite3.connect("app.db", timeout=1)
+db.execute("insert into n values (2)")
+db.commit()
+print(db.execute("select count(*) from n").fetchone()[0])'`); got != "1" {
+		t.Errorf("the next program's write: %q", got)
+	}
+}

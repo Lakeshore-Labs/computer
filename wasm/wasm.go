@@ -200,10 +200,14 @@ func (m *Module) Run(ctx context.Context, r Run) (int, error) {
 }
 
 // instantiate makes an instance of the program for r, started by its _initialize when start is set and the program
-// is a reactor. closeDirs closes the host directories it opened, and is to be called when the instance is closed.
+// is a reactor. closeDirs ends the locks the program left and closes the host directories it opened, and is to be called when the instance is closed.
 func (m *Module) instantiate(ctx context.Context, r Run, start bool) (_ api.Module, closeDirs func(), _ error) {
 	var opened []io.Closer
+	var dirs []*dirFS
 	closeDirs = func() {
+		for _, d := range dirs {
+			d.release()
+		}
 		for _, c := range opened {
 			_ = c.Close()
 		}
@@ -219,7 +223,8 @@ func (m *Module) instantiate(ctx context.Context, r Run, start bool) (_ api.Modu
 			opened = append(opened, host)
 			dir = host
 		}
-		fs = fs.(sysfs.FSConfig).WithSysFSMount(newDirFS(dir, d.ReadOnly), d.Guest)
+		dirs = append(dirs, newDirFS(dir, d.ReadOnly))
+		fs = fs.(sysfs.FSConfig).WithSysFSMount(dirs[len(dirs)-1], d.Guest)
 	}
 	if r.Stdin != nil {
 		r.Stdin = newStdin(ctx, r.Stdin)
