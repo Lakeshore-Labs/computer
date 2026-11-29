@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -25,14 +26,15 @@ type dirFS struct {
 	sys.UnimplementedFS
 	fs       afero.Fs
 	readOnly bool
-	dev      uint64 // the device of its files that have no inode of their own
+	dev      uint64          // the device of its files that have no inode of their own
+	locks    map[string]bool // the .lock directories the program made and has not removed: see release
 }
 
 // devices numbers each dirFS, so that the files of two memory filesystems are not the same file.
 var devices atomic.Uint64
 
 func newDirFS(fs afero.Fs, readOnly bool) *dirFS {
-	return &dirFS{fs: fs, readOnly: readOnly, dev: devices.Add(1)}
+	return &dirFS{fs: fs, readOnly: readOnly, dev: devices.Add(1), locks: map[string]bool{}}
 }
 
 // errno is err as WASI reports it.
@@ -156,7 +158,20 @@ func (d *dirFS) Readlink(p string) (string, sys.Errno) {
 }
 
 func (d *dirFS) Mkdir(p string, perm fs.FileMode) sys.Errno {
-	return d.change(func() error { return d.fs.Mkdir("/"+p, perm) })
+	e := d.change(func() error { return d.fs.Mkdir("/"+p, perm) })
+	if e == 0 && strings.HasSuffix(p, ".lock") {
+		d.locks[p] = true
+	}
+	return e
+}
+
+// release removes the lock directories the program left. WASI has no file locks, so SQLite there locks a database
+// by making the directory <database>.lock, and a program stopped while it holds one would leave the database
+// locked for good. A lock a process holds ends with the process, as the locks of an operating system do.
+func (d *dirFS) release() {
+	for p := range d.locks {
+		d.remove(p, true) // only when it is still an empty directory
+	}
 }
 
 func (d *dirFS) Chmod(p string, perm fs.FileMode) sys.Errno {
@@ -204,7 +219,10 @@ func (d *dirFS) remove(p string, dir bool) sys.Errno {
 	})
 }
 
-func (d *dirFS) Rmdir(p string) sys.Errno  { return d.remove(p, true) }
+func (d *dirFS) Rmdir(p string) sys.Errno {
+	delete(d.locks, p)
+	return d.remove(p, true)
+}
 func (d *dirFS) Unlink(p string) sys.Errno { return d.remove(p, false) }
 
 // Link makes a hard link where the filesystem has them.
