@@ -110,7 +110,11 @@ func WebHandler(get func(*http.Request) (*Computer, string, error), errorLog ...
 			}
 			// The path a host's http.StripPrefix took is part of where the application is mounted.
 			mount := strings.TrimSuffix(stripped(r), "/") + clean[:end]
-			serveCGI(w, r, c, wsgiScript+" "+name[1]+" "+name[2], path.Join(files.dir, dir), mount, clean[end:], stderr)
+			// Run by the session whose files the module was found in, so a mount replaced meanwhile is not run.
+			run := func(ctx context.Context, req *gbash.ExecutionRequest) (int, error) {
+				return runOn(ctx, files.runtime, req)
+			}
+			serveCGI(w, r, run, wsgiScript+" "+name[1]+" "+name[2], path.Join(files.dir, dir), mount, clean[end:], stderr)
 			return
 		}
 		http.FileServerFS(folder).ServeHTTP(w, r)
@@ -130,10 +134,10 @@ func stripped(r *http.Request) string {
 	return prefix
 }
 
-// serveCGI runs script in the computer's shell as a CGI program (RFC 3875), as net/http/cgi's Handler runs one:
-// the request is its variables and its standard input, and what it writes, headers, an empty line and a body, is
-// the response. It returns when the script is over, which a request that ends stops.
-func serveCGI(w http.ResponseWriter, r *http.Request, c *Computer, script, dir, scriptName, pathInfo string, stderr io.Writer) {
+// serveCGI runs script by shell, one of the computer's, as a CGI program (RFC 3875), as net/http/cgi's Handler
+// runs one: the request is its variables and its standard input, and what it writes, headers, an empty line and a
+// body, is the response. It returns when the script is over, which a request that ends stops.
+func serveCGI(w http.ResponseWriter, r *http.Request, shell func(context.Context, *gbash.ExecutionRequest) (int, error), script, dir, scriptName, pathInfo string, stderr io.Writer) {
 	// A script is told its input's length, and is not kept waiting on the client for it.
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -149,7 +153,7 @@ func serveCGI(w http.ResponseWriter, r *http.Request, c *Computer, script, dir, 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		code, err := c.shell(ctx, &gbash.ExecutionRequest{
+		code, err := shell(ctx, &gbash.ExecutionRequest{
 			Script: script, WorkDir: dir, Env: cgiEnv(r, scriptName, pathInfo, len(body)),
 			Stdin: bytes.NewReader(body), Stdout: in, Stderr: stderr,
 		})

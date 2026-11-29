@@ -14,6 +14,7 @@ import (
 
 	"github.com/Lakeshore-Labs/gbash"
 	"github.com/Lakeshore-Labs/gbash/policy"
+	"github.com/spf13/afero"
 )
 
 // The interface pi-durable-go declares for a session's sandbox, which an Environment is to satisfy as it stands.
@@ -156,3 +157,24 @@ func TestAnEnvironmentRunsCommandsAndKeepsFilesUnderTheShellsRules(t *testing.T)
 }
 
 func second[T any](_ T, err error) error { return err }
+
+// A storage replaced by another at the same path while a file of it is being truncated is not written with what
+// the first one held: the truncate reads and writes the one drive.
+func TestAStorageReplacedDuringTruncateIsNotWrittenWithTheOldOnesBytes(t *testing.T) {
+	c := newComputer(t, Config{})
+	run(t, c, "true")
+	replacement := memWith(t, "/a.txt", "NEW-CONTENT")
+	old := &hooked{Fs: memWith(t, "/a.txt", "old!"), name: "/a.txt"}
+	old.on = func() { // the member disconnects the drive and connects another under its name
+		if err := errors.Join(c.Unmount("/mnt/drive"), c.Mount(Mount{Guest: "/mnt/drive", FS: replacement})); err != nil {
+			t.Error(err)
+		}
+	}
+	if err := c.Mount(Mount{Guest: "/mnt/drive", FS: old}); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.Environment().Truncate(context.Background(), "/mnt/drive/a.txt", 3)
+	if got, _ := afero.ReadFile(replacement, "/a.txt"); string(got) == "old" {
+		t.Errorf("the replacement drive's a.txt holds %q, bytes of the disconnected drive", got)
+	}
+}

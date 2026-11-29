@@ -2,6 +2,7 @@ package computer
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,7 +19,7 @@ func webRequest(h http.Handler, method, target, body string) *httptest.ResponseR
 // cgi is a script of c as a handler, mounted at /x.
 func cgi(c *Computer, script string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		serveCGI(w, r, c, script, "", stripped(r)+"/x", strings.TrimPrefix(r.URL.Path, "/x"), io.Discard)
+		serveCGI(w, r, c.shell, script, "", stripped(r)+"/x", strings.TrimPrefix(r.URL.Path, "/x"), io.Discard)
 	})
 }
 
@@ -141,5 +142,29 @@ cp hello/app.py hello/pkg/app.py`)
 		if rec := webRequest(h, "GET", target, ""); rec.Code != http.StatusNotFound {
 			t.Errorf("%s: %d %q", target, rec.Code, rec.Body.String())
 		}
+	}
+}
+
+// An application is run from the drive its module was found on, though the drive is replaced by another at the
+// same path in between.
+func TestAWebAppIsRunFromTheDriveItWasCheckedOn(t *testing.T) {
+	c := newComputer(t, Config{Python: python(t)})
+	run(t, c, "true")
+	app := func(says string) string {
+		return "def app(environ, start_response):\n    start_response('200 OK', [('Content-Type', 'text/plain')])\n    return [b'" + says + "']\n"
+	}
+	replacement := memWith(t, "/app.py", app("NEW"))
+	old := &hooked{Fs: memWith(t, "/app.py", app("OLD")), name: "/app.py"}
+	old.on = func() { // the member disconnects the drive and connects another under its name
+		if err := errors.Join(c.Unmount("/mnt/drive"), c.Mount(Mount{Guest: "/mnt/drive", FS: replacement})); err != nil {
+			t.Error(err)
+		}
+	}
+	if err := c.Mount(Mount{Guest: "/mnt/drive", FS: old}); err != nil {
+		t.Fatal(err)
+	}
+	h := WebHandler(func(*http.Request) (*Computer, string, error) { return c, "/mnt/drive", nil })
+	if rec := webRequest(h, http.MethodGet, "/app:app/", ""); rec.Body.String() != "OLD" {
+		t.Errorf("the module found on the first drive was answered by %d %q", rec.Code, rec.Body.String())
 	}
 }

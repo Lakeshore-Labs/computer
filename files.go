@@ -7,6 +7,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/Lakeshore-Labs/gbash"
 	gbfs "github.com/Lakeshore-Labs/gbash/fs"
 	"github.com/Lakeshore-Labs/gbash/policy"
 	"github.com/spf13/afero/mem"
@@ -17,8 +18,8 @@ import (
 // where every program sees it, and a file may grow no larger than the shell lets one. A relative name is taken
 // from the computer's WorkDir. It is asked for again at each use, since the session is a new one when the tools
 // change; the tools are listed only when there is no session yet, so a file is not kept waiting on an MCP server.
-// The session and its policy are read under one lock, so a Mount or Unmount cannot pair one session's files with
-// another's policy.
+// The session, its policy and its runtime are read under one lock, so a Mount or Unmount cannot pair one
+// session's files with another's policy, or with another's commands.
 func (c *Computer) files(ctx context.Context) (*ruled, error) {
 	c.mu.Lock()
 	made := c.session != nil
@@ -31,7 +32,7 @@ func (c *Computer) files(ctx context.Context) (*ruled, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	s := c.session
-	return &ruled{FileSystem: s.FileSystem(), policy: c.policy, maxFileBytes: s.Limits().MaxFileBytes, dir: c.cfg.WorkDir}, nil
+	return &ruled{FileSystem: s.FileSystem(), policy: c.policy, maxFileBytes: s.Limits().MaxFileBytes, dir: c.cfg.WorkDir, runtime: c.runtime}, nil
 }
 
 // ruled is a session's filesystem behind the session's policy, as gbash puts a command's filesystem behind it.
@@ -41,6 +42,8 @@ type ruled struct {
 	policy       policy.Policy
 	maxFileBytes int64
 	dir          string // what a relative name is taken from
+	// runtime is the session's, which runs a command over these files and no others: see Computer.shell.
+	runtime *gbash.Runtime
 }
 
 // allowed asks the policy for each name and returns the names made absolute.

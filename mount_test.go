@@ -4,11 +4,15 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/Lakeshore-Labs/gbash"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/spf13/afero"
 )
@@ -173,5 +177,140 @@ func TestAClosedComputerRefusesMountAndUnmount(t *testing.T) {
 	}
 	if err := c.Unmount("/mnt/drive"); err == nil || !strings.Contains(err.Error(), "closed") {
 		t.Errorf("an unmount after Close: %v", err)
+	}
+}
+
+// hooked is a filesystem that calls on once, the first time name is opened or described: a moment inside an
+// operation, at which a test changes the computer.
+type hooked struct {
+	afero.Fs
+	name string
+	once sync.Once
+	on   func()
+}
+
+func (h *hooked) hit(name string) {
+	if path.Clean("/"+name) == h.name {
+		h.once.Do(h.on)
+	}
+}
+
+func (h *hooked) OpenFile(name string, flag int, perm os.FileMode) (afero.File, error) {
+	h.hit(name)
+	return h.Fs.OpenFile(name, flag, perm)
+}
+
+func (h *hooked) Open(name string) (afero.File, error) { h.hit(name); return h.Fs.Open(name) }
+
+func (h *hooked) Stat(name string) (os.FileInfo, error) { h.hit(name); return h.Fs.Stat(name) }
+
+// memWith is a filesystem in memory holding the one file name, with content.
+func memWith(t *testing.T, name, content string) afero.Fs {
+	t.Helper()
+	fsys := afero.NewMemMapFs()
+	if err := afero.WriteFile(fsys, name, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return fsys
+}
+
+// Two mounts at one guest, however spelt, are refused: Unmount would take one away and leave the other there.
+func TestNewRefusesTwoMountsAtOneGuest(t *testing.T) {
+	c, err := New(Config{Mounts: []Mount{{Guest: "/mnt/d", FS: drive(t)}, {Guest: " /mnt/d/ ", FS: drive(t)}}, WorkDir: "/"})
+	if err == nil {
+		t.Cleanup(func() { _ = c.Close() })
+		if err := c.Unmount("/mnt/d"); err != nil {
+			t.Fatal(err)
+		}
+		if res := exec(t, c, "cat /mnt/d/a.txt", 0); res.ExitCode == 0 {
+			t.Errorf("after a successful Unmount /mnt/d is still read: %q", res.Stdout)
+		}
+	}
+}
+
+// A guest is cleaned as gbash cleans a mount point, which trims spaces again after cleaning, so the computer's
+// mount, the shell's and Unmount's are at one path.
+func TestAGuestIsCleanedAsGbashCleansIt(t *testing.T) {
+	c := newComputer(t, Config{Mounts: []Mount{{Guest: "/mnt/d /", FS: drive(t)}}})
+	if got := run(t, c, "cat /mnt/d/a.txt"); got != "a" {
+		t.Errorf("the shell read %q", got)
+	}
+	if !slices.ContainsFunc(c.Mounts(), func(m Mount) bool { return m.Guest == "/mnt/d" }) {
+		t.Errorf("Mounts has no /mnt/d: %v", c.Mounts())
+	}
+	if err := c.Unmount("/mnt/d"); err != nil {
+		t.Errorf("unmounting /mnt/d: %v", err)
+	}
+	if err := c.Mount(Mount{Guest: "/mnt/e", FS: drive(t)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Mount(Mount{Guest: "/mnt/e /", FS: drive(t)}); err == nil {
+		t.Error("a second mount at /mnt/e, spelt \"/mnt/e /\", was made")
+	}
+}
+
+// A host directory that another mount still uses is left open when one of its mounts is unmounted.
+func TestUnmountKeepsARootAnotherMountUses(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c := newComputer(t, Config{Mounts: []Mount{{Guest: "/mnt/a", Host: dir}}})
+	i := slices.IndexFunc(c.Mounts(), func(m Mount) bool { return m.Guest == "/mnt/a" })
+	if err := c.Mount(Mount{Guest: "/mnt/b", FS: c.Mounts()[i].FS}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Unmount("/mnt/b"); err != nil {
+		t.Fatal(err)
+	}
+	if res := exec(t, c, "cat /mnt/a/a.txt", 0); res.ExitCode != 0 {
+		t.Errorf("/mnt/a, still mounted, cannot be read: %q", res.Stderr)
+	}
+}
+
+// A command that would start in a folder that is gone, as one in a mount since unmounted, starts in WorkDir: the
+// shell would otherwise make the folder again, in memory, and the mount's path would be listed.
+func TestAnUnmountedWorkingDirectoryIsNotMadeAgain(t *testing.T) {
+	c := newComputer(t, Config{})
+	run(t, c, "true")
+	if err := c.Mount(Mount{Guest: "/mnt/drive", FS: drive(t)}); err != nil {
+		t.Fatal(err)
+	}
+	run(t, c, "cd /mnt/drive")
+	if err := c.Unmount("/mnt/drive"); err != nil {
+		t.Fatal(err)
+	}
+	if res := exec(t, c, "pwd; ls /mnt", 0); res.Stdout != "/home/user\n" {
+		t.Errorf("the next command, carried into the removed mount, was told exit %d %q", res.ExitCode, res.Stdout)
+	}
+	res, err := c.Exec(context.Background(), &gbash.ExecutionRequest{Script: "pwd; ls /mnt", WorkDir: "/mnt/drive", Env: map[string]string{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Stdout != "/home/user\n" { // as the terminal's prompt asks, with a working directory of its own
+		t.Errorf("a command asked to start in the removed mount was told exit %d %q", res.ExitCode, res.Stdout)
+	}
+}
+
+// An option given in Config may ask the computer for its mounts while a session is made from it.
+func TestAnOptionMayCallMounts(t *testing.T) {
+	var c *Computer
+	asked := func(*gbash.Config) error {
+		if c != nil {
+			_ = c.Mounts()
+		}
+		return nil
+	}
+	c, err := New(Config{Mounts: []Mount{{Guest: "/home/user", Host: t.TempDir()}}, WorkDir: "/home/user", Options: []gbash.Option{asked}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { defer close(done); _, _ = c.Session(context.Background()) }()
+	select {
+	case <-done:
+		_ = c.Close()
+	case <-time.After(5 * time.Second):
+		t.Fatal("Session did not return: an option that calls Mounts waits on the computer forever")
 	}
 }

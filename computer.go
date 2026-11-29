@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -179,6 +180,9 @@ type Computer struct {
 	cfg  Config
 	site string // a host directory: the generated Python package, rewritten when the tools change
 	tmp  string // a host directory mounted at /tmp when the caller mounts none, removed by Close
+	// mounts is cfg.Mounts as Mounts returns it, replaced with it, so that Mounts takes no lock: an option of
+	// Config.Options, run while the session is made with mu held, may ask for it.
+	mounts atomic.Pointer[[]Mount]
 
 	mu     sync.Mutex
 	closed bool // set by Close
@@ -231,16 +235,35 @@ func New(cfg Config) (_ *Computer, err error) {
 		}
 		c.cfg.Mounts[i].FS, c.opened = dir, append(c.opened, dir)
 	}
-	for _, m := range c.cfg.Mounts {
+	for i, m := range c.cfg.Mounts {
+		if slices.ContainsFunc(c.cfg.Mounts[:i], func(o Mount) bool { return o.Guest == m.Guest }) {
+			return nil, fmt.Errorf("computer: two mounts at %s", m.Guest)
+		}
 		if err := onAFolder(m, c.cfg.Mounts); err != nil {
 			return nil, err
 		}
 	}
+	c.setMounts(c.cfg.Mounts)
 	return c, nil
 }
 
-// cleanGuest is a mount's guest path as gbash cleans a mount point.
-func cleanGuest(guest string) string { return path.Clean("/" + strings.TrimSpace(guest)) }
+// setMounts makes mounts the computer's, for its sessions and for Mounts.
+func (c *Computer) setMounts(mounts []Mount) {
+	c.cfg.Mounts = mounts
+	c.mounts.Store(&mounts)
+}
+
+// cleanGuest is a mount's guest path as gbash cleans a mount point: gbash trims and cleans the path it is given,
+// so the path is trimmed and cleaned until that changes nothing, as "/d /" is "/d " cleaned and "/d" trimmed.
+func cleanGuest(guest string) string {
+	for {
+		cleaned := path.Clean("/" + strings.TrimSpace(guest))
+		if cleaned == guest {
+			return cleaned
+		}
+		guest = cleaned
+	}
+}
 
 // onAFolder checks that the mount m, when it is inside another, is on a folder of it, which must be there, as an
 // operating system's mount point is: a program lists the outer directory itself, and would not see a mount the
@@ -290,11 +313,7 @@ func shellMounts(mounts []Mount, at string) []gbfs.MountConfig {
 }
 
 // Mounts is every directory the computer mounts, the caller's and its own, as they are now.
-func (c *Computer) Mounts() []Mount {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return slices.Clone(c.cfg.Mounts)
-}
+func (c *Computer) Mounts() []Mount { return slices.Clone(*c.mounts.Load()) }
 
 // Mount mounts m on the running computer, as a mount given in Config is mounted: its Guest is cleaned as New
 // cleans one, a host directory is opened and is closed by Unmount or Close, and it is read-only or writable to the
@@ -335,13 +354,13 @@ func (c *Computer) Mount(m Mount) error {
 		m.FS, opened = dir, dir
 	}
 	before := c.cfg.Mounts
-	c.cfg.Mounts = append(slices.Clone(before), m) // a new slice: a running command's session holds the old one
+	c.setMounts(append(slices.Clone(before), m)) // a new slice: a running command's session holds the old one
 	err := onAFolder(m, c.cfg.Mounts)
 	if err == nil {
 		err = c.remake()
 	}
 	if err != nil {
-		c.cfg.Mounts = before
+		c.setMounts(before)
 		if opened != nil {
 			err = errors.Join(err, opened.Close())
 		}
@@ -356,7 +375,8 @@ func (c *Computer) Mount(m Mount) error {
 // Unmount removes the mount at guest from the running computer, from the next command on, as Mount adds one; a
 // command already running keeps it, and a host directory it is reading is closed under it. A host directory that
 // New or Mount opened is closed; an FS is the caller's. Unmounting a guest that is not mounted is an error that is
-// fs.ErrNotExist, and the computer's own mounts, and one with mounts inside it, cannot be unmounted.
+// fs.ErrNotExist, and the computer's own mounts, and one with mounts inside it, cannot be unmounted. A host
+// directory another mount still uses, as one of Mounts given to Mount again, stays open until Close.
 func (c *Computer) Unmount(guest string) error {
 	guest = cleanGuest(guest)
 	refused := func(err error) error { return &fs.PathError{Op: "unmount", Path: guest, Err: err} }
@@ -376,12 +396,13 @@ func (c *Computer) Unmount(guest string) error {
 		return refused(syscall.EBUSY)
 	}
 	before, m := c.cfg.Mounts, c.cfg.Mounts[i]
-	c.cfg.Mounts = slices.Delete(slices.Clone(before), i, i+1)
+	c.setMounts(slices.Delete(slices.Clone(before), i, i+1))
 	if err := c.remake(); err != nil {
-		c.cfg.Mounts = before
+		c.setMounts(before)
 		return err
 	}
-	if dir, ok := m.FS.(*files.Root); ok {
+	// A host directory another mount still uses, as one given again as an FS, stays open until Close.
+	if dir, ok := m.FS.(*files.Root); ok && !slices.ContainsFunc(c.cfg.Mounts, func(o Mount) bool { other, ok := o.FS.(*files.Root); return ok && other == dir }) {
 		if j := slices.Index(c.opened, dir); j >= 0 {
 			c.opened = slices.Delete(c.opened, j, j+1)
 			return dir.Close()
@@ -446,6 +467,15 @@ func (c *Computer) Exec(ctx context.Context, req *gbash.ExecutionRequest) (*gbas
 		c.mu.Unlock()
 		req = &r
 	}
+	// A folder that is gone, as one in a mount since unmounted, is not started in: the shell would make it again,
+	// in memory, where it would be listed as though the mount were there. The command starts in WorkDir.
+	if req.WorkDir != "" {
+		if info, err := s.FileSystem().Stat(ctx, gbfs.Resolve(c.cfg.WorkDir, req.WorkDir)); err != nil || !info.IsDir() {
+			r := *req
+			r.WorkDir = c.cfg.WorkDir
+			req = &r
+		}
+	}
 	res, err := s.Exec(ctx, req)
 	if carry && res != nil {
 		c.mu.Lock()
@@ -460,7 +490,8 @@ const listTimeout = 5 * time.Second
 
 // Session is the computer's shell session, for its filesystem and for interactive use. The tools are listed on
 // every call: when they have changed, the commands and the Python package are made again and the session is a new
-// one over the same files.
+// one over the same files. A session kept is a snapshot: Mount and Unmount make a new one, and a command run on
+// one kept from before has the mounts it had.
 func (c *Computer) Session(ctx context.Context) (*gbash.Session, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

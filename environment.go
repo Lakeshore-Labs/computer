@@ -56,6 +56,11 @@ func (c *Computer) shell(ctx context.Context, req *gbash.ExecutionRequest) (int,
 	c.mu.Lock()
 	rt := c.runtime
 	c.mu.Unlock()
+	return runOn(ctx, rt, req)
+}
+
+// runOn runs req in a shell of its own made by rt, and returns its exit code: see Environment.Run.
+func runOn(ctx context.Context, rt *gbash.Runtime, req *gbash.ExecutionRequest) (int, error) {
 	res, err := rt.Run(ctx, req)
 	switch {
 	case ctx.Err() != nil:
@@ -124,6 +129,11 @@ func (e *Environment) Read(ctx context.Context, name string, offset, length int6
 	if err != nil {
 		return nil, err
 	}
+	return read(ctx, files, name, offset, length)
+}
+
+// read is Read of files.
+func read(ctx context.Context, files *ruled, name string, offset, length int64) ([]byte, error) {
 	if offset < 0 {
 		return nil, told("read", name, fs.ErrInvalid)
 	}
@@ -157,6 +167,11 @@ func (e *Environment) Write(ctx context.Context, name string, content []byte, ap
 	if err != nil {
 		return err
 	}
+	return write(ctx, files, name, content, appending)
+}
+
+// write is Write to files.
+func write(ctx context.Context, files *ruled, name string, content []byte, appending bool) error {
 	flag := os.O_WRONLY | os.O_CREATE | os.O_TRUNC
 	if appending {
 		flag = os.O_WRONLY | os.O_CREATE | os.O_APPEND
@@ -172,7 +187,8 @@ func (e *Environment) Write(ctx context.Context, name string, content []byte, ap
 // Truncate makes the file size bytes long, cutting its end off or adding zero bytes to it.
 func (e *Environment) Truncate(ctx context.Context, name string, size int64) error {
 	// ponytail: the filesystem has no truncate, so the kept part is read and written back; a truncate of its own
-	// when files too large to hold twice are cut.
+	// when files too large to hold twice are cut. Both are of the one session's files, so a drive replaced at the
+	// same path in between is not written with what the first one held.
 	files, err := e.c.files(ctx)
 	switch {
 	case err != nil:
@@ -182,11 +198,11 @@ func (e *Environment) Truncate(ctx context.Context, name string, size int64) err
 	case files.maxFileBytes > 0 && size > files.maxFileBytes: // before that much memory is asked for
 		return told("truncate", name, gbfs.ErrFileTooLarge)
 	}
-	kept, err := e.Read(ctx, name, 0, size)
+	kept, err := read(ctx, files, name, 0, size)
 	if err != nil {
 		return err
 	}
-	return e.Write(ctx, name, append(kept, make([]byte, size-int64(len(kept)))...), false)
+	return write(ctx, files, name, append(kept, make([]byte, size-int64(len(kept)))...), false)
 }
 
 // List is a directory's entries in the order of their names.
