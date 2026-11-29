@@ -145,6 +145,14 @@ one stays read-only.
 A host directory is opened with `files.Dir`, which goes through Go's `os.Root` and cannot be left by `..` or by a
 symbolic link. A filesystem of your own decides for itself what a name may reach.
 
+A running computer takes a mount and gives one up, from its next command on: a command already running keeps the
+mounts it started with. The computer's own mounts, `/tmp` and Python's, stay.
+
+```go
+err := c.Mount(computer.Mount{Guest: "/mnt/drive", FS: drive})
+err = c.Unmount("/mnt/drive") // errors.Is(err, fs.ErrNotExist) when nothing is mounted there
+```
+
 ## Tools as commands and as Python
 
 A server named `wiki` with a tool `read_wiki_structure` that takes `repoName` is:

@@ -9,7 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"path"
@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Lakeshore-Labs/computer/files"
@@ -178,11 +179,12 @@ type Computer struct {
 	cfg  Config
 	site string // a host directory: the generated Python package, rewritten when the tools change
 	tmp  string // a host directory mounted at /tmp when the caller mounts none, removed by Close
-	// opened are the host directories among the mounts, opened by New and closed by Close.
-	opened []io.Closer
 
-	mu      sync.Mutex
+	mu sync.Mutex
+	// opened are the host directories among the mounts, opened by New or Mount and closed by Unmount or Close.
+	opened  []*files.Root
 	listed  [sha256.Size]byte // the tools the session was built from
+	listing []tools.Tool      // the same tools, from which Mount and Unmount make the session again
 	written [sha256.Size]byte // the tools the Python package was last written from
 	session *gbash.Session
 	runtime *gbash.Runtime    // the session's, from which an Environment's command is given a session of its own
@@ -205,7 +207,7 @@ func New(cfg Config) (_ *Computer, err error) {
 	}
 	c.cfg.Mounts = slices.Clone(cfg.Mounts)
 	for i, m := range c.cfg.Mounts {
-		c.cfg.Mounts[i].Guest = path.Clean("/" + strings.TrimSpace(m.Guest)) // as gbash cleans a mount point
+		c.cfg.Mounts[i].Guest = cleanGuest(m.Guest)
 	}
 	if !slices.ContainsFunc(c.cfg.Mounts, func(m Mount) bool { return m.Guest == "/tmp" }) {
 		if c.tmp, err = os.MkdirTemp("", "computer-tmp"); err != nil {
@@ -228,18 +230,29 @@ func New(cfg Config) (_ *Computer, err error) {
 		}
 		c.cfg.Mounts[i].FS, c.opened = dir, append(c.opened, dir)
 	}
-	// A mount inside another is on a folder of it, which must be there, as an operating system's mount point is:
-	// a program lists the outer directory itself, and would not see a mount the shell shows.
 	for _, m := range c.cfg.Mounts {
-		outer, ok := outerOf(m, c.cfg.Mounts)
-		if !ok {
-			continue
-		}
-		if info, err := outer.FS.Stat(strings.TrimPrefix(m.Guest, outer.Guest)); err != nil || !info.IsDir() {
-			return nil, fmt.Errorf("computer: the mount %s is inside %s, which has no such folder", m.Guest, outer.Guest)
+		if err := onAFolder(m, c.cfg.Mounts); err != nil {
+			return nil, err
 		}
 	}
 	return c, nil
+}
+
+// cleanGuest is a mount's guest path as gbash cleans a mount point.
+func cleanGuest(guest string) string { return path.Clean("/" + strings.TrimSpace(guest)) }
+
+// onAFolder checks that the mount m, when it is inside another, is on a folder of it, which must be there, as an
+// operating system's mount point is: a program lists the outer directory itself, and would not see a mount the
+// shell shows.
+func onAFolder(m Mount, mounts []Mount) error {
+	outer, ok := outerOf(m, mounts)
+	if !ok {
+		return nil
+	}
+	if info, err := outer.FS.Stat(strings.TrimPrefix(m.Guest, outer.Guest)); err != nil || !info.IsDir() {
+		return fmt.Errorf("computer: the mount %s is inside %s, which has no such folder", m.Guest, outer.Guest)
+	}
+	return nil
 }
 
 // mountOf is the mount name is in: the nearest one around it.
@@ -275,11 +288,121 @@ func shellMounts(mounts []Mount, at string) []gbfs.MountConfig {
 	return table
 }
 
-// Mounts is every directory the computer mounts, the caller's and its own.
-func (c *Computer) Mounts() []Mount { return c.cfg.Mounts }
+// Mounts is every directory the computer mounts, the caller's and its own, as they are now.
+func (c *Computer) Mounts() []Mount {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.cfg.Mounts)
+}
+
+// Mount mounts m on the running computer, as a mount given in Config is mounted: its Guest is cleaned as New
+// cleans one, a host directory is opened and is closed by Unmount or Close, and it is read-only or writable to the
+// shell, the file tools and every program alike. It is there from the next command on, in the shell, the
+// Environment, the terminal's prompt and the MCP server, which all use the computer's session: the session is made
+// again over the same files, as when the tools change. A command already running keeps the mounts it started with.
+//
+// A mount at the root, at one of the computer's own (/tmp, which a computer always has, and Python's), where one
+// is already, over others, or inside a read-only mount is refused. One inside a writable mount must be on a folder
+// that is there, as in New.
+func (c *Computer) Mount(m Mount) error {
+	m.Guest = cleanGuest(m.Guest)
+	refused := func(err error) error { return &fs.PathError{Op: "mount", Path: m.Guest, Err: err} }
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if m.Guest == "/" || c.own(m.Guest) {
+		return refused(errors.New("the computer's own"))
+	}
+	if slices.ContainsFunc(c.cfg.Mounts, func(o Mount) bool { return o.Guest == m.Guest }) {
+		return refused(fs.ErrExist)
+	}
+	if outer, ok := outerOf(m, c.cfg.Mounts); ok && outer.ReadOnly {
+		return refused(fmt.Errorf("inside the read-only mount %s", outer.Guest))
+	}
+	if slices.ContainsFunc(c.cfg.Mounts, func(o Mount) bool { return strings.HasPrefix(o.Guest, m.Guest+"/") }) {
+		return refused(errors.New("other mounts are inside it"))
+	}
+	var opened *files.Root
+	if m.FS == nil {
+		dir, err := files.Dir(m.Host)
+		if err != nil {
+			return refused(err)
+		}
+		m.FS, opened = dir, dir
+	}
+	before := c.cfg.Mounts
+	c.cfg.Mounts = append(slices.Clone(before), m) // a new slice: a running command's session holds the old one
+	err := onAFolder(m, c.cfg.Mounts)
+	if err == nil {
+		err = c.remake()
+	}
+	if err != nil {
+		c.cfg.Mounts = before
+		if opened != nil {
+			err = errors.Join(err, opened.Close())
+		}
+		return err
+	}
+	if opened != nil {
+		c.opened = append(c.opened, opened)
+	}
+	return nil
+}
+
+// Unmount removes the mount at guest from the running computer, from the next command on, as Mount adds one; a
+// command already running keeps it, and a host directory it is reading is closed under it. A host directory that
+// New or Mount opened is closed; an FS is the caller's. Unmounting a guest that is not mounted is an error that is
+// fs.ErrNotExist, and the computer's own mounts, and one with mounts inside it, cannot be unmounted.
+func (c *Computer) Unmount(guest string) error {
+	guest = cleanGuest(guest)
+	refused := func(err error) error { return &fs.PathError{Op: "unmount", Path: guest, Err: err} }
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.own(guest) {
+		return refused(errors.New("the computer's own"))
+	}
+	i := slices.IndexFunc(c.cfg.Mounts, func(m Mount) bool { return m.Guest == guest })
+	if i < 0 {
+		return refused(fs.ErrNotExist)
+	}
+	if slices.ContainsFunc(c.cfg.Mounts, func(o Mount) bool { return strings.HasPrefix(o.Guest, guest+"/") }) {
+		return refused(syscall.EBUSY)
+	}
+	before, m := c.cfg.Mounts, c.cfg.Mounts[i]
+	c.cfg.Mounts = slices.Delete(slices.Clone(before), i, i+1)
+	if err := c.remake(); err != nil {
+		c.cfg.Mounts = before
+		return err
+	}
+	if dir, ok := m.FS.(*files.Root); ok {
+		if j := slices.Index(c.opened, dir); j >= 0 {
+			c.opened = slices.Delete(c.opened, j, j+1)
+			return dir.Close()
+		}
+	}
+	return nil
+}
+
+// own reports whether guest is one of the computer's own mounts.
+func (c *Computer) own(guest string) bool {
+	return guest == "/tmp" || c.cfg.Python != nil && (guest == pythonLib || guest == pythonSite)
+}
+
+// remake makes the session again over the same files with the tools last listed, after the mounts have changed,
+// and is called with c.mu held. gbash's mount table could take a mount at its top, but not one inside another
+// mount, and the shell's policy and python3's directories are made from the mounts, so the session is made again
+// as a whole, as Session makes it when the tools change. Nothing is lost: the shell writes only in mounts. With no
+// session yet the first command makes one.
+func (c *Computer) remake() error {
+	if c.session == nil {
+		return nil
+	}
+	return c.newSession(context.Background(), c.listing)
+}
 
 // Close removes what the computer keeps on the host. The caller's mounts are the caller's and stay.
 func (c *Computer) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	var err error
 	for _, dir := range c.opened {
 		err = errors.Join(err, dir.Close())
@@ -340,21 +463,37 @@ func (c *Computer) Session(ctx context.Context) (*gbash.Session, error) {
 		return nil, err
 	}
 	if sum := digest(listed); c.session == nil || sum != c.listed {
-		opts, err := c.options(listed)
-		if err != nil {
+		if err := c.newSession(ctx, listed); err != nil {
 			return nil, err
 		}
-		rt, err := gbash.New(opts...)
-		if err != nil {
-			return nil, err
-		}
-		s, err := rt.NewSession(ctx)
-		if err != nil {
-			return nil, err
-		}
-		c.session, c.runtime, c.listed = s, rt, sum
+		c.listed = sum
 	}
 	return c.session, nil
+}
+
+// newSession makes the session from the mounts and the tools listed, with c.mu held. When it fails, the session
+// and what options sets for it are as they were.
+func (c *Computer) newSession(ctx context.Context, listed []tools.Tool) (err error) {
+	pol, calling, modules := c.policy, c.calling, c.modules
+	defer func() {
+		if err != nil {
+			c.policy, c.calling, c.modules = pol, calling, modules
+		}
+	}()
+	opts, err := c.options(listed)
+	if err != nil {
+		return err
+	}
+	rt, err := gbash.New(opts...)
+	if err != nil {
+		return err
+	}
+	s, err := rt.NewSession(ctx)
+	if err != nil {
+		return err
+	}
+	c.session, c.runtime, c.listing = s, rt, listed
+	return nil
 }
 
 // shellBuiltins are the shell's builtins. gbash keeps its list to itself, so its shell is asked, once.
