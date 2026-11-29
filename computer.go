@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -180,8 +181,9 @@ type Computer struct {
 	cfg  Config
 	site string // a host directory: the generated Python package, rewritten when the tools change
 	tmp  string // a host directory mounted at /tmp when the caller mounts none, removed by Close
-	// mounts is cfg.Mounts as Mounts returns it, replaced with it, so that Mounts takes no lock: an option of
-	// Config.Options, run while the session is made with mu held, may ask for it.
+	// mounts is cfg.Mounts as Mounts returns it, published once a change to them has been made, so that Mounts
+	// takes no lock (an option of Config.Options, run while the session is made with mu held, may ask for it) and
+	// never has a mount that is being checked and may yet be refused.
 	mounts atomic.Pointer[[]Mount]
 
 	mu     sync.Mutex
@@ -197,6 +199,9 @@ type Computer struct {
 	calling []string          // the commands that call tools, as the session names them
 	modules []string          // the same tools' modules in the Python package, in the same order
 	env     map[string]string // the shell's exported variables and working directory after the last Exec
+	// workDir is the shell's own working directory, WorkDir as gbash takes it (its /home/agent when WorkDir is
+	// empty), from which a command's relative working directory is taken.
+	workDir string
 }
 
 // New makes a computer. Close it to free what it holds on the host.
@@ -243,13 +248,15 @@ func New(cfg Config) (_ *Computer, err error) {
 			return nil, err
 		}
 	}
-	c.setMounts(c.cfg.Mounts)
+	c.workDir = gbfs.Clean(gbash.MountableFileSystem(gbash.MountableFileSystemOptions{WorkingDir: c.cfg.WorkDir}).WorkingDir)
+	c.publish()
 	return c, nil
 }
 
-// setMounts makes mounts the computer's, for its sessions and for Mounts.
-func (c *Computer) setMounts(mounts []Mount) {
-	c.cfg.Mounts = mounts
+// publish makes the mounts as they are now those Mounts returns, once a change to them has been made. The slice
+// is never changed in place: a change makes a new one.
+func (c *Computer) publish() {
+	mounts := c.cfg.Mounts
 	c.mounts.Store(&mounts)
 }
 
@@ -312,7 +319,11 @@ func shellMounts(mounts []Mount, at string) []gbfs.MountConfig {
 	return table
 }
 
-// Mounts is every directory the computer mounts, the caller's and its own, as they are now.
+// Mounts is every directory the computer mounts, the caller's and its own, as the last Mount or Unmount that was
+// made left them. A host directory among them is a *files.Root the computer opened and closes: given to Mount
+// again as it is, it stays open while either mount has it. A filesystem that wraps one, as afero.NewReadOnlyFs
+// does, cannot be seen through, so it must wrap a root the caller opened with files.Dir and closes itself: the
+// computer's would be closed under it when the mount it was opened for is unmounted.
 func (c *Computer) Mounts() []Mount { return slices.Clone(*c.mounts.Load()) }
 
 // Mount mounts m on the running computer, as a mount given in Config is mounted: its Guest is cleaned as New
@@ -354,13 +365,13 @@ func (c *Computer) Mount(m Mount) error {
 		m.FS, opened = dir, dir
 	}
 	before := c.cfg.Mounts
-	c.setMounts(append(slices.Clone(before), m)) // a new slice: a running command's session holds the old one
+	c.cfg.Mounts = append(slices.Clone(before), m) // a new slice: a running command's session holds the old one
 	err := onAFolder(m, c.cfg.Mounts)
 	if err == nil {
 		err = c.remake()
 	}
 	if err != nil {
-		c.setMounts(before)
+		c.cfg.Mounts = before
 		if opened != nil {
 			err = errors.Join(err, opened.Close())
 		}
@@ -369,14 +380,16 @@ func (c *Computer) Mount(m Mount) error {
 	if opened != nil {
 		c.opened = append(c.opened, opened)
 	}
+	c.publish()
 	return nil
 }
 
 // Unmount removes the mount at guest from the running computer, from the next command on, as Mount adds one; a
 // command already running keeps it, and a host directory it is reading is closed under it. A host directory that
 // New or Mount opened is closed; an FS is the caller's. Unmounting a guest that is not mounted is an error that is
-// fs.ErrNotExist, and the computer's own mounts, and one with mounts inside it, cannot be unmounted. A host
-// directory another mount still uses, as one of Mounts given to Mount again, stays open until Close.
+// fs.ErrNotExist, and the computer's own mounts, one with mounts inside it, and the one that holds WorkDir cannot
+// be unmounted (syscall.EBUSY). A host directory another mount still is, as one of Mounts given to Mount again,
+// stays open until Close; see Mounts for one wrapped.
 func (c *Computer) Unmount(guest string) error {
 	guest = cleanGuest(guest)
 	refused := func(err error) error { return &fs.PathError{Op: "unmount", Path: guest, Err: err} }
@@ -392,15 +405,19 @@ func (c *Computer) Unmount(guest string) error {
 	if i < 0 {
 		return refused(fs.ErrNotExist)
 	}
-	if slices.ContainsFunc(c.cfg.Mounts, func(o Mount) bool { return strings.HasPrefix(o.Guest, guest+"/") }) {
+	// As a busy mount cannot be unmounted: with WorkDir gone, the shell would make it again, in memory, and start
+	// every command there.
+	if slices.ContainsFunc(c.cfg.Mounts, func(o Mount) bool { return strings.HasPrefix(o.Guest, guest+"/") }) ||
+		c.workDir == guest || strings.HasPrefix(c.workDir, guest+"/") {
 		return refused(syscall.EBUSY)
 	}
 	before, m := c.cfg.Mounts, c.cfg.Mounts[i]
-	c.setMounts(slices.Delete(slices.Clone(before), i, i+1))
+	c.cfg.Mounts = slices.Delete(slices.Clone(before), i, i+1)
 	if err := c.remake(); err != nil {
-		c.setMounts(before)
+		c.cfg.Mounts = before
 		return err
 	}
+	c.publish()
 	// A host directory another mount still uses, as one given again as an FS, stays open until Close.
 	if dir, ok := m.FS.(*files.Root); ok && !slices.ContainsFunc(c.cfg.Mounts, func(o Mount) bool { other, ok := o.FS.(*files.Root); return ok && other == dir }) {
 		if j := slices.Index(c.opened, dir); j >= 0 {
@@ -467,14 +484,24 @@ func (c *Computer) Exec(ctx context.Context, req *gbash.ExecutionRequest) (*gbas
 		c.mu.Unlock()
 		req = &r
 	}
-	// A folder that is gone, as one in a mount since unmounted, is not started in: the shell would make it again,
-	// in memory, where it would be listed as though the mount were there. The command starts in WorkDir.
-	if req.WorkDir != "" {
-		if info, err := s.FileSystem().Stat(ctx, gbfs.Resolve(c.cfg.WorkDir, req.WorkDir)); err != nil || !info.IsDir() {
-			r := *req
-			r.WorkDir = c.cfg.WorkDir
-			req = &r
+	c.mu.Lock()
+	workDir := c.workDir
+	c.mu.Unlock()
+	// A command asked to start in a folder that is gone, as one in a mount since unmounted, runs nothing: the
+	// shell would make the folder again, in memory, and run it there. The next one starts in the shell's own.
+	if dir, why := gone(ctx, s.FileSystem(), workDir, req.WorkDir); why != "" {
+		res := &gbash.ExecutionResult{ExitCode: 1, Stderr: refusal(req, dir, why, "; the next command starts in "+workDir)}
+		res.FinalEnv = maps.Clone(req.Env)
+		if res.FinalEnv == nil {
+			res.FinalEnv = map[string]string{}
 		}
+		res.FinalEnv["PWD"] = workDir
+		if carry {
+			c.mu.Lock()
+			c.env = res.FinalEnv
+			c.mu.Unlock()
+		}
+		return res, nil
 	}
 	res, err := s.Exec(ctx, req)
 	if carry && res != nil {
@@ -518,10 +545,10 @@ func (c *Computer) Session(ctx context.Context) (*gbash.Session, error) {
 // newSession makes the session from the mounts and the tools listed, with c.mu held. When it fails, the session
 // and what options sets for it are as they were.
 func (c *Computer) newSession(ctx context.Context, listed []tools.Tool) (err error) {
-	pol, calling, modules := c.policy, c.calling, c.modules
+	pol, calling, modules, workDir := c.policy, c.calling, c.modules, c.workDir
 	defer func() {
 		if err != nil {
-			c.policy, c.calling, c.modules = pol, calling, modules
+			c.policy, c.calling, c.modules, c.workDir = pol, calling, modules, workDir
 		}
 	}()
 	opts, err := c.options(listed)
@@ -648,7 +675,44 @@ func (c *Computer) options(listed []tools.Tool) ([]gbash.Option, error) {
 		_ = option(&built)
 	}
 	c.policy = built.Policy
+	if built.FileSystem.WorkingDir != "" {
+		c.workDir = gbfs.Clean(built.FileSystem.WorkingDir)
+	}
 	return opts, nil
+}
+
+// gone is why a command cannot start in dir, taken from workDir as gbash takes it, and the folder it is: no why
+// when it is a folder there, or is the shell's own working directory, which the shell makes when it is missing.
+func gone(ctx context.Context, fsys gbfs.FileSystem, workDir, dir string) (abs, why string) {
+	if dir == "" {
+		return workDir, ""
+	}
+	abs = gbfs.Resolve(workDir, dir)
+	if abs == workDir {
+		return abs, ""
+	}
+	info, err := fsys.Stat(ctx, abs)
+	switch {
+	case err == nil && info.IsDir():
+		return abs, ""
+	case err == nil:
+		return abs, "Not a directory"
+	case errors.Is(err, fs.ErrNotExist):
+		return abs, "No such file or directory"
+	case errors.Is(err, fs.ErrPermission):
+		return abs, "Permission denied"
+	}
+	return abs, err.Error()
+}
+
+// refusal is what a command refused as gone is told, written to its Stderr too: the folder and why, as a shell
+// says it, and that nothing was run.
+func refusal(req *gbash.ExecutionRequest, dir, why, more string) string {
+	msg := fmt.Sprintf("bash: %s: %s: the working directory is gone, and nothing was run%s\n", dir, why, more)
+	if req.Stderr != nil {
+		_, _ = io.WriteString(req.Stderr, msg)
+	}
+	return msg
 }
 
 // readOnlyMounts is the shell's policy, which refuses a change in a read-only mount and says why. A path is in the

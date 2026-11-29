@@ -173,8 +173,26 @@ func TestAStorageReplacedDuringTruncateIsNotWrittenWithTheOldOnesBytes(t *testin
 	if err := c.Mount(Mount{Guest: "/mnt/drive", FS: old}); err != nil {
 		t.Fatal(err)
 	}
-	_ = c.Environment().Truncate(context.Background(), "/mnt/drive/a.txt", 3)
-	if got, _ := afero.ReadFile(replacement, "/a.txt"); string(got) == "old" {
-		t.Errorf("the replacement drive's a.txt holds %q, bytes of the disconnected drive", got)
+	if err := c.Environment().Truncate(context.Background(), "/mnt/drive/a.txt", 3); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := afero.ReadFile(replacement, "/a.txt"); err != nil || string(got) != "NEW-CONTENT" {
+		t.Errorf("the replacement drive's a.txt holds %q, %v", got, err)
+	}
+	if got, err := afero.ReadFile(old.Fs, "/a.txt"); err != nil || string(got) != "old" {
+		t.Errorf("the truncated drive's a.txt holds %q, %v", got, err)
+	}
+}
+
+// A command Run in a folder that is gone runs nothing and says which folder is gone.
+func TestRunInAGoneFolderRunsNothing(t *testing.T) {
+	c := newComputer(t, Config{})
+	var stderr strings.Builder
+	code, err := c.Environment().Run(context.Background(), "touch /home/user/ran", "/home/user/gone", nil, false, io.Discard, &stderr)
+	if err != nil || code == 0 || !strings.Contains(stderr.String(), "/home/user/gone: No such file or directory") {
+		t.Errorf("Run in a gone folder: exit %d, %v, %q", code, err, stderr.String())
+	}
+	if res := exec(t, c, "ls /home/user", 0); res.Stdout != "" {
+		t.Errorf("the command ran elsewhere: %q", res.Stdout)
 	}
 }

@@ -32,7 +32,7 @@ func (c *Computer) files(ctx context.Context) (*ruled, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	s := c.session
-	return &ruled{FileSystem: s.FileSystem(), policy: c.policy, maxFileBytes: s.Limits().MaxFileBytes, dir: c.cfg.WorkDir, runtime: c.runtime}, nil
+	return &ruled{FileSystem: s.FileSystem(), policy: c.policy, maxFileBytes: s.Limits().MaxFileBytes, dir: c.cfg.WorkDir, runtime: c.runtime, workDir: c.workDir}, nil
 }
 
 // ruled is a session's filesystem behind the session's policy, as gbash puts a command's filesystem behind it.
@@ -42,8 +42,20 @@ type ruled struct {
 	policy       policy.Policy
 	maxFileBytes int64
 	dir          string // what a relative name is taken from
-	// runtime is the session's, which runs a command over these files and no others: see Computer.shell.
+	// runtime is the session's, which runs a command over these files and no others, and workDir the shell's own
+	// working directory: see run.
 	runtime *gbash.Runtime
+	workDir string
+}
+
+// run runs req in a shell of its own over these files, and returns its exit code: see Environment.Run. A command
+// asked to start in a folder that is gone runs nothing, and is exit code 1 with an error output that says so.
+func (r *ruled) run(ctx context.Context, req *gbash.ExecutionRequest) (int, error) {
+	if dir, why := gone(ctx, r.FileSystem, r.workDir, req.WorkDir); why != "" {
+		refusal(req, dir, why, "")
+		return 1, nil
+	}
+	return runOn(ctx, r.runtime, req)
 }
 
 // allowed asks the policy for each name and returns the names made absolute.

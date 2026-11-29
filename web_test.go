@@ -2,12 +2,15 @@ package computer
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func webRequest(h http.Handler, method, target, body string) *httptest.ResponseRecorder {
@@ -166,5 +169,40 @@ func TestAWebAppIsRunFromTheDriveItWasCheckedOn(t *testing.T) {
 	h := WebHandler(func(*http.Request) (*Computer, string, error) { return c, "/mnt/drive", nil })
 	if rec := webRequest(h, http.MethodGet, "/app:app/", ""); rec.Body.String() != "OLD" {
 		t.Errorf("the module found on the first drive was answered by %d %q", rec.Code, rec.Body.String())
+	}
+}
+
+// An application sees the tools as they are now: the tools are listed again for a request to one, as for a
+// command, though no command has run since a tool was added.
+func TestAWebAppSeesAToolAddedSinceTheLastCommand(t *testing.T) {
+	var server *mcp.Server
+	c := newComputer(t, Config{Python: python(t), Tools: testTools(t, func(s *mcp.Server) { server = s; listNotes(s) })})
+	run(t, c, `mkdir -p www && cat > www/app.py <<'PY'
+def app(environ, start_response):
+    from tools import tasks
+    start_response('200 OK', [('Content-Type', 'text/plain')])
+    return [str(tasks.count()["count"]).encode()]
+PY`)
+	mcp.AddTool(server, &mcp.Tool{Name: "tasks_count", Description: "Count the tasks."},
+		func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, map[string]int, error) {
+			return nil, map[string]int{"count": 7}, nil
+		})
+	h := WebHandler(func(*http.Request) (*Computer, string, error) { return c, "www", nil })
+	if rec := webRequest(h, http.MethodGet, "/app:app/", ""); rec.Code != http.StatusOK || rec.Body.String() != "7" {
+		t.Errorf("the application was answered by %d %q", rec.Code, rec.Body.String())
+	}
+}
+
+// A CGI script asked to start in a folder that is gone is not run.
+func TestCGIInAGoneFolderIsNotRun(t *testing.T) {
+	c := newComputer(t, Config{})
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		serveCGI(w, r, c.shell, "touch /home/user/ran; printf 'Status: 200 OK\\r\\n\\r\\nran'", "/home/user/gone", "/x", "", io.Discard)
+	})
+	if rec := webRequest(h, http.MethodGet, "/x", ""); rec.Code == http.StatusOK {
+		t.Errorf("the script was run: %d %q", rec.Code, rec.Body.String())
+	}
+	if res := exec(t, c, "ls /home/user", 0); res.Stdout != "" {
+		t.Errorf("the script ran elsewhere: %q", res.Stdout)
 	}
 }

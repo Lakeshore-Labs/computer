@@ -43,7 +43,8 @@ func (c *Computer) Describe(ctx context.Context) (string, error) {
 // over the computer's files: nothing is carried from one to the next, and one neither waits for another nor for
 // the computer's own Exec. Output is written to stdout and stderr while the command runs, and a pipeline's
 // commands may write at the same time. When ctx ends the command is stopped and ctx's error returned. A command
-// that ran and failed, or that the shell does not have (127), is an exit code and no error.
+// that ran and failed, or that the shell does not have (127), is an exit code and no error, as is one whose dir is
+// gone, as a folder in a mount since unmounted is: it runs nothing, and its error output names the folder.
 func (e *Environment) Run(ctx context.Context, script, dir string, env map[string]string, replaceEnv bool, stdout, stderr io.Writer) (int, error) {
 	return e.c.shell(ctx, &gbash.ExecutionRequest{Script: script, WorkDir: dir, Env: env, ReplaceEnv: replaceEnv, Stdout: stdout, Stderr: stderr})
 }
@@ -53,10 +54,11 @@ func (c *Computer) shell(ctx context.Context, req *gbash.ExecutionRequest) (int,
 	if _, err := c.Session(ctx); err != nil { // the tools as they are now
 		return 0, err
 	}
-	c.mu.Lock()
-	rt := c.runtime
-	c.mu.Unlock()
-	return runOn(ctx, rt, req)
+	files, err := c.files(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return files.run(ctx, req)
 }
 
 // runOn runs req in a shell of its own made by rt, and returns its exit code: see Environment.Run.

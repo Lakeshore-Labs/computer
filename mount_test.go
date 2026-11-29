@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -218,13 +219,11 @@ func memWith(t *testing.T, name, content string) afero.Fs {
 func TestNewRefusesTwoMountsAtOneGuest(t *testing.T) {
 	c, err := New(Config{Mounts: []Mount{{Guest: "/mnt/d", FS: drive(t)}, {Guest: " /mnt/d/ ", FS: drive(t)}}, WorkDir: "/"})
 	if err == nil {
-		t.Cleanup(func() { _ = c.Close() })
-		if err := c.Unmount("/mnt/d"); err != nil {
-			t.Fatal(err)
-		}
-		if res := exec(t, c, "cat /mnt/d/a.txt", 0); res.ExitCode == 0 {
-			t.Errorf("after a successful Unmount /mnt/d is still read: %q", res.Stdout)
-		}
+		_ = c.Close()
+		t.Fatal("New made a computer with two mounts at /mnt/d")
+	}
+	if !strings.Contains(err.Error(), "/mnt/d") {
+		t.Errorf("the error does not name the guest: %v", err)
 	}
 }
 
@@ -268,27 +267,101 @@ func TestUnmountKeepsARootAnotherMountUses(t *testing.T) {
 	}
 }
 
-// A command that would start in a folder that is gone, as one in a mount since unmounted, starts in WorkDir: the
-// shell would otherwise make the folder again, in memory, and the mount's path would be listed.
-func TestAnUnmountedWorkingDirectoryIsNotMadeAgain(t *testing.T) {
+// A command asked to start in a folder that is gone, as one in a mount since unmounted, runs nothing and says
+// which folder is gone, as a shell says it, and the folder is not made again, so the mount's path is not listed.
+// The command after it starts in WorkDir, as the refusal says.
+func TestACommandInAGoneFolderRunsNothing(t *testing.T) {
 	c := newComputer(t, Config{})
-	run(t, c, "true")
-	if err := c.Mount(Mount{Guest: "/mnt/drive", FS: drive(t)}); err != nil {
+	run(t, c, "echo kept > notes.tmp")
+	kept := func() bool { return exec(t, c, "cat /home/user/notes.tmp", 0).Stdout == "kept\n" }
+	d := drive(t)
+	if err := d.Mkdir("/x", 0o755); err != nil {
 		t.Fatal(err)
 	}
-	run(t, c, "cd /mnt/drive")
+	if err := c.Mount(Mount{Guest: "/mnt/drive", FS: d}); err != nil {
+		t.Fatal(err)
+	}
+	run(t, c, "cd /mnt/drive/x")
 	if err := c.Unmount("/mnt/drive"); err != nil {
 		t.Fatal(err)
 	}
-	if res := exec(t, c, "pwd; ls /mnt", 0); res.Stdout != "/home/user\n" {
-		t.Errorf("the next command, carried into the removed mount, was told exit %d %q", res.ExitCode, res.Stdout)
+	res := exec(t, c, "rm -f *.tmp", 0)
+	if res.ExitCode == 0 || !strings.Contains(res.Stderr, "/mnt/drive/x: No such file or directory") {
+		t.Errorf("a command in the gone folder was told exit %d %q", res.ExitCode, res.Stderr)
 	}
-	res, err := c.Exec(context.Background(), &gbash.ExecutionRequest{Script: "pwd; ls /mnt", WorkDir: "/mnt/drive", Env: map[string]string{}})
+	if !kept() {
+		t.Error("the command ran elsewhere: notes.tmp is gone")
+	}
+	if res := exec(t, c, "pwd; ls /mnt", 0); res.Stdout != "/home/user\n" || res.ExitCode == 0 {
+		t.Errorf("the command after it was told exit %d %q", res.ExitCode, res.Stdout)
+	}
+	// The terminal's prompt asks for its own working directory, absolute, relative to WorkDir, or a file.
+	for dir, want := range map[string]string{"/mnt/drive/x": "/mnt/drive/x: No such file or directory", "gone": "/home/user/gone: No such file or directory", "notes.tmp": "/home/user/notes.tmp: Not a directory"} {
+		res, err := c.Exec(context.Background(), &gbash.ExecutionRequest{Script: "rm -f *.tmp", WorkDir: dir, Env: map[string]string{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.ExitCode == 0 || !strings.Contains(res.Stderr, want) {
+			t.Errorf("a command asked to start in %q was told exit %d %q", dir, res.ExitCode, res.Stderr)
+		}
+	}
+	if !kept() {
+		t.Error("a command asked to start in a gone folder ran elsewhere: notes.tmp is gone")
+	}
+}
+
+// A relative working directory is taken from the shell's own, which is gbash's /home/agent when WorkDir is empty.
+func TestARelativeWorkingDirectoryIsTakenFromTheShells(t *testing.T) {
+	home := t.TempDir()
+	if err := os.Mkdir(filepath.Join(home, "project"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	c, err := New(Config{Mounts: []Mount{{Guest: "/home/agent", Host: home}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Stdout != "/home/user\n" { // as the terminal's prompt asks, with a working directory of its own
-		t.Errorf("a command asked to start in the removed mount was told exit %d %q", res.ExitCode, res.Stdout)
+	t.Cleanup(func() { _ = c.Close() })
+	res, err := c.Exec(context.Background(), &gbash.ExecutionRequest{Script: "pwd", WorkDir: "project"})
+	if err != nil || res.Stdout != "/home/agent/project\n" {
+		t.Errorf("a command asked to start in project: %v, exit %d %q %q", err, res.ExitCode, res.Stdout, res.Stderr)
+	}
+}
+
+// The mount that holds WorkDir cannot be unmounted, as a busy mount cannot: the shell would make WorkDir again,
+// in memory, and start every command in it.
+func TestTheMountHoldingWorkDirCannotBeUnmounted(t *testing.T) {
+	c, err := New(Config{Mounts: []Mount{{Guest: "/mnt/drive", FS: drive(t)}}, WorkDir: "/mnt/drive/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	run(t, c, "true")
+	if err := c.Unmount("/mnt/drive"); !errors.Is(err, syscall.EBUSY) {
+		t.Errorf("unmounting the mount that holds WorkDir: %v", err)
+	}
+	if got := run(t, c, "pwd; cat a.txt"); got != "/mnt/drive\na" {
+		t.Errorf("the next command was told %q", got)
+	}
+}
+
+// Mounts has a mount only once it is made: one that is refused is never among them, even while it is checked.
+func TestMountsHasOnlyAMountThatWasMade(t *testing.T) {
+	c := newComputer(t, Config{})
+	run(t, c, "true")
+	var seen []Mount
+	outer := &hooked{Fs: afero.NewMemMapFs(), name: "/missing"}
+	outer.on = func() { seen = c.Mounts() }
+	if err := c.Mount(Mount{Guest: "/mnt/outer", FS: outer}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Mount(Mount{Guest: "/mnt/outer/missing", FS: drive(t)}); err == nil {
+		t.Fatal("a mount on a folder that is not there was made")
+	}
+	if seen == nil {
+		t.Fatal("the folder was not looked for")
+	}
+	if slices.ContainsFunc(seen, func(m Mount) bool { return m.Guest == "/mnt/outer/missing" }) {
+		t.Errorf("Mounts had the mount while it was checked: %v", seen)
 	}
 }
 

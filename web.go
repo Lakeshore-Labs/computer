@@ -16,6 +16,7 @@ import (
 	"os"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -66,6 +67,11 @@ func WebHandler(get func(*http.Request) (*Computer, string, error), errorLog ...
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		c, root, err := get(r)
+		// A request that may be to an application lists the tools first, as a command does, so the application
+		// sees them as they are now; the files and the runtime are then of the one session.
+		if err == nil && slices.ContainsFunc(strings.Split(r.URL.Path, "/"), wsgiName.MatchString) {
+			_, err = c.Session(ctx)
+		}
 		var files *ruled
 		if err == nil {
 			files, err = c.files(ctx)
@@ -111,10 +117,7 @@ func WebHandler(get func(*http.Request) (*Computer, string, error), errorLog ...
 			// The path a host's http.StripPrefix took is part of where the application is mounted.
 			mount := strings.TrimSuffix(stripped(r), "/") + clean[:end]
 			// Run by the session whose files the module was found in, so a mount replaced meanwhile is not run.
-			run := func(ctx context.Context, req *gbash.ExecutionRequest) (int, error) {
-				return runOn(ctx, files.runtime, req)
-			}
-			serveCGI(w, r, run, wsgiScript+" "+name[1]+" "+name[2], path.Join(files.dir, dir), mount, clean[end:], stderr)
+			serveCGI(w, r, files.run, wsgiScript+" "+name[1]+" "+name[2], path.Join(files.dir, dir), mount, clean[end:], stderr)
 			return
 		}
 		http.FileServerFS(folder).ServeHTTP(w, r)
