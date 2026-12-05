@@ -182,6 +182,9 @@ type Computer struct {
 	// opened are the host directories among the mounts, opened by New and closed by Close.
 	opened []io.Closer
 
+	// Runtime options can inspect Mounts while Session holds mu.
+	mountsMu sync.Mutex
+
 	mu      sync.Mutex
 	listed  [sha256.Size]byte // the tools the session was built from
 	written [sha256.Size]byte // the tools the Python package was last written from
@@ -290,8 +293,8 @@ func shellMounts(mounts []Mount, at string) []gbfs.MountConfig {
 
 // Mounts is every directory the computer mounts, the caller's and its own.
 func (c *Computer) Mounts() []Mount {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mountsMu.Lock()
+	defer c.mountsMu.Unlock()
 	return slices.Clone(c.cfg.Mounts)
 }
 
@@ -371,7 +374,9 @@ func (c *Computer) Session(ctx context.Context) (*gbash.Session, error) {
 			return nil, err
 		}
 		c.session, c.runtime, c.listed = s, rt, sum
+		c.mountsMu.Lock()
 		c.cfg.Mounts = mounts
+		c.mountsMu.Unlock()
 	}
 	return c.session, nil
 }
