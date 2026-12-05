@@ -14,6 +14,7 @@ func TestSearchTools(t *testing.T) {
 		"tools/zeta":      {Tool: &mcp.Tool{Name: "echo", Description: "Returns a literal [x]"}},
 		"tools/docs:echo": {Tool: &mcp.Tool{Name: "echo"}},
 		"tools/-other":    {Tool: &mcp.Tool{Name: "other"}},
+		"tools/unicode":   {Tool: &mcp.Tool{Name: "lookup", Description: "ΟΣ and i\u0307stanbul"}},
 	}
 	for _, tc := range []struct {
 		name       string
@@ -23,6 +24,8 @@ func TestSearchTools(t *testing.T) {
 	}{
 		{name: "advertised names in sorted path order", args: []string{"EcHo"}, stdout: "tools/docs:echo\ntools/zeta\n"},
 		{name: "literal substring in description", args: []string{"--tools", "[X]"}, stdout: "tools/zeta\n"},
+		{name: "final sigma in description", args: []string{"ος"}, stdout: "tools/unicode\n"},
+		{name: "dotted I in query", args: []string{"İstanbul"}, stdout: "tools/unicode\n"},
 		{name: "merged filename", args: []string{"docs:"}, stdout: "tools/docs:echo\n"},
 		{name: "scope excludes tools", args: []string{"--resources", "--skills", "echo"}},
 		{name: "combined scopes include tools", args: []string{"--resources", "echo", "--tools"}, stdout: "tools/docs:echo\ntools/zeta\n"},

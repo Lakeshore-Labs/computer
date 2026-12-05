@@ -7,6 +7,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/Lakeshore-Labs/gbash/commands"
+	"golang.org/x/text/cases"
+	"golang.org/x/text/language"
 )
 
 func searchTools(inv *commands.Invocation, merged map[string]Tool) error {
@@ -50,12 +52,13 @@ func searchTools(inv *commands.Invocation, merged map[string]Tool) error {
 	if otherScopes && !tools {
 		return nil
 	}
-	needle := strings.ToLower(*query)
+	lower := cases.Lower(language.Und)
+	needle := lower.String(*query)
 	for _, relative := range sortedKeys(merged) {
 		tool := merged[relative]
-		if strings.Contains(strings.ToLower(path.Base(relative)), needle) ||
-			strings.Contains(strings.ToLower(tool.Name), needle) ||
-			strings.Contains(strings.ToLower(tool.Description), needle) {
+		if strings.Contains(lower.String(path.Base(relative)), needle) ||
+			strings.Contains(lower.String(tool.Name), needle) ||
+			strings.Contains(lower.String(tool.Description), needle) {
 			if _, err := fmt.Fprintln(inv.Stdout, relative); err != nil {
 				return err
 			}
