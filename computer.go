@@ -219,7 +219,7 @@ func New(cfg Config) (_ *Computer, err error) {
 			Mount{Guest: pythonSite, Host: c.site, ReadOnly: true})
 	}
 	if root := cfg.MCPRoot; root != "" {
-		if !path.IsAbs(root) || root == "/" || path.Clean(root) != root {
+		if !path.IsAbs(root) || root == "/" || path.Clean(root) != root || strings.TrimSpace(root) != root || strings.ContainsRune(root, 0) {
 			return nil, fmt.Errorf("computer: MCPRoot must be a clean absolute directory other than /: %q", root)
 		}
 		for _, m := range c.cfg.Mounts {
@@ -356,7 +356,8 @@ func (c *Computer) Session(ctx context.Context) (*gbash.Session, error) {
 		return nil, err
 	}
 	if sum := digest(listed); c.session == nil || sum != c.listed {
-		opts, err := c.options(listed)
+		mounts := slices.Clone(c.cfg.Mounts)
+		opts, err := c.options(listed, mounts)
 		if err != nil {
 			return nil, err
 		}
@@ -369,6 +370,7 @@ func (c *Computer) Session(ctx context.Context) (*gbash.Session, error) {
 			return nil, err
 		}
 		c.session, c.runtime, c.listed = s, rt, sum
+		c.cfg.Mounts = mounts
 	}
 	return c.session, nil
 }
@@ -421,20 +423,14 @@ func (c *Computer) Options(ctx context.Context) ([]gbash.Option, error) {
 	if err != nil {
 		return nil, err
 	}
-	return c.options(listed)
+	return c.options(listed, slices.Clone(c.cfg.Mounts))
 }
 
-func (c *Computer) options(listed []tools.Tool) ([]gbash.Option, error) {
+func (c *Computer) options(listed []tools.Tool, mounts []Mount) ([]gbash.Option, error) {
 	registry := gbash.DefaultRegistry()
 	// gbash's optional commands, except its python (a subset, and native code) and its nodejs (not yet safe).
 	if err := errors.Join(awk.Register(registry), htmltomarkdown.Register(registry), jq.Register(registry), sqlite3.Register(registry), yq.Register(registry)); err != nil {
 		return nil, err
-	}
-	mounts := c.cfg.Mounts
-	if c.cfg.MCPRoot != "" {
-		// The last mount is the catalog reserved in New. Each runtime gets
-		// its own snapshot, including the Python commands registered below.
-		mounts = slices.Clone(mounts)
 	}
 	custom := c.cfg.Commands
 	if c.cfg.Python != nil {
@@ -474,6 +470,7 @@ func (c *Computer) options(listed []tools.Tool) ([]gbash.Option, error) {
 		if err != nil {
 			return nil, err
 		}
+		// New reserves the final mount for this runtime’s catalog.
 		mounts[len(mounts)-1].FS = fs
 	}
 	c.calling, c.modules = names, tools.Modules(sorted)
@@ -492,7 +489,6 @@ func (c *Computer) options(listed []tools.Tool) ([]gbash.Option, error) {
 	for _, option := range opts {
 		_ = option(&built)
 	}
-	c.cfg.Mounts = mounts
 	c.policy = built.Policy
 	return opts, nil
 }
@@ -547,7 +543,8 @@ func (c *Computer) About(toolCommands, toolModules []string) string {
 		b.WriteString(" python3 has numpy, pandas, scipy, scikit-learn, statsmodels, matplotlib, seaborn, Pillow, lxml, openpyxl, xlsxwriter, python-docx, python-pptx, pypdf, pdfplumber and reportlab; it has no network, threads or subprocesses.")
 	}
 	if c.cfg.MCPRoot != "" {
-		fmt.Fprintf(&b, "\nSearch for MCP tools with %s/search --tools QUERY. Run a matching path under %s with --help for its arguments.", c.cfg.MCPRoot, c.cfg.MCPRoot)
+		search, _ := syntax.Quote(path.Join(c.cfg.MCPRoot, "search"), syntax.LangBash)
+		fmt.Fprintf(&b, "\nSearch for MCP tools with %s --tools QUERY. Run a matching path under %s with --help for its arguments.", search, c.cfg.MCPRoot)
 	}
 	if len(toolCommands) > 0 {
 		fmt.Fprintf(&b, "\nThese commands call tools: %s. Run one with --help to see its tools, and `<command> <tool> --help` for a tool's arguments. A tool prints its result as text or JSON.", strings.Join(toolCommands, ", "))

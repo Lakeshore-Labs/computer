@@ -61,3 +61,13 @@ func TestMCPToolDirectoryRefresh(t *testing.T) {
 		t.Errorf("updated listing: %q", got)
 	}
 }
+
+func TestMCPRootRejectsAmbiguousMountPoints(t *testing.T) {
+	for _, root := range []string{"tools", "/", "/mcp ", "/mcp/../work", "/work", "/work/sub"} {
+		c, err := New(Config{MCPRoot: root, Mounts: []Mount{{Guest: "/work/sub", Host: t.TempDir()}}})
+		if err == nil {
+			_ = c.Close()
+			t.Errorf("accepted MCPRoot %q", root)
+		}
+	}
+}
