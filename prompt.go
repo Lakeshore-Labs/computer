@@ -280,6 +280,9 @@ type typed struct {
 	changed  chan struct{} // closed, and made again, when any of the above changes
 }
 
+// IsTerminal distinguishes prompt input from a pipe or redirection.
+func (*typed) IsTerminal() bool { return true }
+
 func newTyped(echo io.Writer) *typed { return &typed{echo: echo, changed: make(chan struct{})} }
 
 // notify wakes a read waiting for a change; s.mu is held.

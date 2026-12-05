@@ -135,6 +135,9 @@ func parseToolArgs(tool Tool, args []string, stdin io.Reader) (json.RawMessage, 
 	}
 	data := []byte(raw)
 	fromStdin := !hasRaw || raw == "-"
+	if !hasRaw && options.empty && mcpfsTerminalInput(stdin) {
+		return json.RawMessage("{}"), pretty, false, nil
+	}
 	if fromStdin && stdin != nil {
 		var err error
 		data, err = io.ReadAll(io.LimitReader(stdin, mcpfsInputLimit+1))
@@ -158,6 +161,24 @@ func parseToolArgs(tool Tool, args []string, stdin io.Reader) (json.RawMessage, 
 		return nil, false, false, fmt.Errorf("expected a JSON object")
 	}
 	return data, pretty, false, nil
+}
+
+// gbash wraps stdin in shell descriptors and exposes their reader through UnderlyingReader.
+func mcpfsTerminalInput(reader io.Reader) bool {
+	for range 32 {
+		if tty, ok := reader.(interface{ IsTerminal() bool }); ok && tty.IsTerminal() {
+			return true
+		}
+		if redirect, ok := reader.(interface{ RedirectPath() string }); ok && redirect.RedirectPath() == "/dev/tty" {
+			return true
+		}
+		wrapped, ok := reader.(interface{ UnderlyingReader() io.Reader })
+		if !ok {
+			return false
+		}
+		reader = wrapped.UnderlyingReader()
+	}
+	return false
 }
 
 const (

@@ -191,7 +191,9 @@ inspects the tool.
 
 The executable accepts schema field names as `--name value` or `--name=value`, one positional JSON
 object, or JSON on stdin. For complex schemas, help shows which fields accept named options.
-If the option table exceeds its limit, pass a JSON object. Use `--pretty` for indented JSON and `--` to pass a tool field named
+If the option table exceeds its limit, pass a JSON object. At the interactive prompt, a tool with
+no declared parameters can run directly. To type JSON for a tool that needs input, enter it on stdin
+and press Ctrl-D. Use `--pretty` for indented JSON and `--` to pass a tool field named
 `pretty` or `help`. Structured results preserve their envelope. A single unannotated text block
 prints verbatim. Other content blocks print as JSON, including binary data encoded in base64.
 Tool and RPC errors produce a JSON diagnostic on stdout and a failing exit status.
