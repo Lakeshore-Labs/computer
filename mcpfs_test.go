@@ -62,6 +62,19 @@ func TestMCPToolDirectoryRefresh(t *testing.T) {
 	}
 }
 
+func TestMCPToolPathsUseStartupPATH(t *testing.T) {
+	for _, bin := range []string{"/bin", "/tool's bin"} {
+		t.Run(bin, func(t *testing.T) {
+			c := newComputer(t, Config{MCPRoot: "/mcp", Tools: testTools(t, countTasks),
+				Options: []gbash.Option{gbash.WithBaseEnv(map[string]string{"PATH": bin})}})
+			got := run(t, c, `PATH=/elsewhere; /mcp/search count && /mcp/tools/count_all '{}'`)
+			if got != "tools/count_all\n{\"count\":7}" {
+				t.Fatalf("got %q", got)
+			}
+		})
+	}
+}
+
 func TestMCPRootRejectsAmbiguousMountPoints(t *testing.T) {
 	for _, root := range []string{"tools", "/", "/mcp ", "/mcp/../work", "/work", "/work/sub"} {
 		c, err := New(Config{MCPRoot: root, Mounts: []Mount{{Guest: "/work/sub", Host: t.TempDir()}}})

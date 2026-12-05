@@ -272,8 +272,9 @@ func outerOf(m Mount, mounts []Mount) (Mount, bool) { return mountOf(path.Dir(m.
 // it is their base: gbash's own mount table, once for each mount that holds others.
 func shellMounts(mounts []Mount, at string) []gbfs.MountConfig {
 	var table []gbfs.MountConfig
-	for _, m := range mounts {
-		if outer, _ := outerOf(m, mounts); outer.Guest != at {
+	for i := range mounts {
+		m := &mounts[i]
+		if outer, _ := outerOf(*m, mounts); outer.Guest != at {
 			continue
 		}
 		var factory gbfs.Factory = gbfs.FactoryFunc(func(context.Context) (gbfs.FileSystem, error) {
@@ -357,7 +358,7 @@ func (c *Computer) Session(ctx context.Context) (*gbash.Session, error) {
 	}
 	if sum := digest(listed); c.session == nil || sum != c.listed {
 		mounts := slices.Clone(c.cfg.Mounts)
-		opts, err := c.options(listed, mounts)
+		opts, err := c.options(ctx, listed, mounts)
 		if err != nil {
 			return nil, err
 		}
@@ -423,10 +424,10 @@ func (c *Computer) Options(ctx context.Context) ([]gbash.Option, error) {
 	if err != nil {
 		return nil, err
 	}
-	return c.options(listed, slices.Clone(c.cfg.Mounts))
+	return c.options(ctx, listed, slices.Clone(c.cfg.Mounts))
 }
 
-func (c *Computer) options(listed []tools.Tool, mounts []Mount) ([]gbash.Option, error) {
+func (c *Computer) options(ctx context.Context, listed []tools.Tool, mounts []Mount) ([]gbash.Option, error) {
 	registry := gbash.DefaultRegistry()
 	// gbash's optional commands, except its python (a subset, and native code) and its nodejs (not yet safe).
 	if err := errors.Join(awk.Register(registry), htmltomarkdown.Register(registry), jq.Register(registry), sqlite3.Register(registry), yq.Register(registry)); err != nil {
@@ -465,15 +466,6 @@ func (c *Computer) options(listed []tools.Tool, mounts []Mount) ([]gbash.Option,
 		}
 		names = append(names, name)
 	}
-	if c.cfg.MCPRoot != "" {
-		fs, err := tools.MountCatalog(registry, c.cfg.Tools, listed)
-		if err != nil {
-			return nil, err
-		}
-		// New reserves the final mount for this runtime’s catalog.
-		mounts[len(mounts)-1].FS = fs
-	}
-	c.calling, c.modules = names, tools.Modules(sorted)
 	writable := []string{"/dev/null"} // gbash's own device, which a redirect to nowhere writes
 	for _, m := range mounts {
 		if !m.ReadOnly {
@@ -489,6 +481,23 @@ func (c *Computer) options(listed []tools.Tool, mounts []Mount) ([]gbash.Option,
 	for _, option := range opts {
 		_ = option(&built)
 	}
+	if c.cfg.MCPRoot != "" {
+		startupPath, set := built.BaseEnv["PATH"]
+		if !set && built.Host != nil {
+			defaults, err := built.Host.Defaults(ctx)
+			if err != nil {
+				return nil, err
+			}
+			startupPath = defaults.Env["PATH"]
+		}
+		fs, err := tools.MountCatalog(registry, c.cfg.Tools, listed, startupPath)
+		if err != nil {
+			return nil, err
+		}
+		// The shell and Python open this snapshot when the runtime starts.
+		mounts[len(mounts)-1].FS = fs
+	}
+	c.calling, c.modules = names, tools.Modules(sorted)
 	c.policy = built.Policy
 	return opts, nil
 }

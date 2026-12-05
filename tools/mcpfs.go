@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"github.com/Lakeshore-Labs/gbash/commands"
+	gbfs "github.com/Lakeshore-Labs/gbash/fs"
+	"github.com/Lakeshore-Labs/gbash/shell/syntax"
 	"github.com/spf13/afero"
 )
 
@@ -46,7 +48,7 @@ func boundedComponent(name string) string {
 // MountCatalog registers the shell command and returns the files for this listing.
 // Each session gets its own snapshot, so a catalog refresh cannot retarget an
 // invocation that has already started.
-func MountCatalog(registry *commands.Registry, sources []Source, listed []Tool) (afero.Fs, error) {
+func MountCatalog(registry *commands.Registry, sources []Source, listed []Tool, startupPath string) (afero.Fs, error) {
 	driver := "computer-mcp-invoke"
 	for _, exists := registry.Lookup(driver); exists; _, exists = registry.Lookup(driver) {
 		driver += "-tools"
@@ -90,7 +92,26 @@ func MountCatalog(registry *commands.Registry, sources []Source, listed []Tool) 
 		}
 		return afero.WriteFile(files, p, []byte(script), 0o555)
 	}
-	prefix := "#!/bin/sh\nexec /usr/bin/" + driver
+	// gbash installs every command in each nonempty directory on its startup PATH.
+	// Pin one of those paths so a later PATH change cannot redirect a tool.
+	if strings.TrimSpace(startupPath) == "" {
+		startupPath = "/usr/bin"
+	}
+	var executable string
+	for dir := range strings.SplitSeq(startupPath, ":") {
+		if dir = strings.TrimSpace(dir); dir != "" {
+			executable = path.Join(gbfs.Clean(dir), driver)
+			break
+		}
+	}
+	if executable == "" {
+		return nil, fmt.Errorf("MCP tool directory: startup PATH has no command directory")
+	}
+	quoted, err := syntax.Quote(executable, syntax.LangBash)
+	if err != nil {
+		return nil, err
+	}
+	prefix := "#!/bin/bash\nexec " + quoted
 	for _, t := range listed {
 		name := component(t.Name)
 		canonical := path.Join(dirs[t.Source], "tools", name)
