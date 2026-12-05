@@ -517,7 +517,7 @@ func toolHelp(tool Tool) string {
 		return short
 	}
 	var help strings.Builder
-	name := mcpfsVisible(tool.Name)
+	name := component(tool.Name)
 	description := tool.Description
 	if description == "" {
 		description = "No description supplied."

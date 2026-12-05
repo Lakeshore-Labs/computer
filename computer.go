@@ -48,6 +48,7 @@ type Config struct {
 	Hostname string             // the computer's name: what hostname and uname -n print, and $HOSTNAME; gbash's own default when empty
 	Group    string             // the user's group: $GROUP, and what id and a file's listing name; gbash's own default when empty
 	Commands []commands.Command // commands beyond the shell's own
+	MCPRoot  string             // optional absolute guest directory for mcpfs-style tool files and catalog search
 	Tools    []tools.Source     // the MCP servers whose tools become commands and the Python package `tools`
 	Python   *Python            // python3; nil for none
 	// Options are further gbash options, applied last: gbash.WithHTTPAccess or WithNetwork for curl, which the
@@ -217,6 +218,17 @@ func New(cfg Config) (_ *Computer, err error) {
 		c.cfg.Mounts = append(c.cfg.Mounts, Mount{Guest: pythonLib, Host: filepath.Join(cfg.Python.dir, "lib"), ReadOnly: true},
 			Mount{Guest: pythonSite, Host: c.site, ReadOnly: true})
 	}
+	if root := cfg.MCPRoot; root != "" {
+		if !path.IsAbs(root) || root == "/" || path.Clean(root) != root {
+			return nil, fmt.Errorf("computer: MCPRoot must be a clean absolute directory other than /: %q", root)
+		}
+		for _, m := range c.cfg.Mounts {
+			if m.Guest == root || strings.HasPrefix(m.Guest, root+"/") {
+				return nil, fmt.Errorf("computer: MCPRoot %s overlaps mount %s", root, m.Guest)
+			}
+		}
+		c.cfg.Mounts = append(c.cfg.Mounts, Mount{Guest: root, FS: afero.NewReadOnlyFs(afero.NewMemMapFs()), ReadOnly: true})
+	}
 	// Each host directory is opened once, so that the shell and every program are given the one filesystem.
 	for i, m := range c.cfg.Mounts {
 		if m.FS != nil {
@@ -276,7 +288,11 @@ func shellMounts(mounts []Mount, at string) []gbfs.MountConfig {
 }
 
 // Mounts is every directory the computer mounts, the caller's and its own.
-func (c *Computer) Mounts() []Mount { return c.cfg.Mounts }
+func (c *Computer) Mounts() []Mount {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.cfg.Mounts)
+}
 
 // Close removes what the computer keeps on the host. The caller's mounts are the caller's and stay.
 func (c *Computer) Close() error {
@@ -415,6 +431,11 @@ func (c *Computer) options(listed []tools.Tool) ([]gbash.Option, error) {
 		return nil, err
 	}
 	mounts := c.cfg.Mounts
+	if c.cfg.MCPRoot != "" {
+		// The last mount is the catalog reserved in New. Each runtime gets
+		// its own snapshot, including the Python commands registered below.
+		mounts = slices.Clone(mounts)
+	}
 	custom := c.cfg.Commands
 	if c.cfg.Python != nil {
 		if sum := digest(listed); sum != c.written {
@@ -448,6 +469,13 @@ func (c *Computer) options(listed []tools.Tool) ([]gbash.Option, error) {
 		}
 		names = append(names, name)
 	}
+	if c.cfg.MCPRoot != "" {
+		fs, err := tools.MountCatalog(registry, c.cfg.Tools, listed)
+		if err != nil {
+			return nil, err
+		}
+		mounts[len(mounts)-1].FS = fs
+	}
 	c.calling, c.modules = names, tools.Modules(sorted)
 	writable := []string{"/dev/null"} // gbash's own device, which a redirect to nowhere writes
 	for _, m := range mounts {
@@ -464,6 +492,7 @@ func (c *Computer) options(listed []tools.Tool) ([]gbash.Option, error) {
 	for _, option := range opts {
 		_ = option(&built)
 	}
+	c.cfg.Mounts = mounts
 	c.policy = built.Policy
 	return opts, nil
 }
@@ -516,6 +545,9 @@ func (c *Computer) About(toolCommands, toolModules []string) string {
 	b.WriteString(".")
 	if c.cfg.Python != nil {
 		b.WriteString(" python3 has numpy, pandas, scipy, scikit-learn, statsmodels, matplotlib, seaborn, Pillow, lxml, openpyxl, xlsxwriter, python-docx, python-pptx, pypdf, pdfplumber and reportlab; it has no network, threads or subprocesses.")
+	}
+	if c.cfg.MCPRoot != "" {
+		fmt.Fprintf(&b, "\nSearch for MCP tools with %s/search --tools QUERY. Run a matching path under %s with --help for its arguments.", c.cfg.MCPRoot, c.cfg.MCPRoot)
 	}
 	if len(toolCommands) > 0 {
 		fmt.Fprintf(&b, "\nThese commands call tools: %s. Run one with --help to see its tools, and `<command> <tool> --help` for a tool's arguments. A tool prints its result as text or JSON.", strings.Join(toolCommands, ", "))

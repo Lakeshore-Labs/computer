@@ -168,6 +168,38 @@ as Python spells it: a server named `my-wiki` is the command `my-wiki` and the m
 A server given without a name, as a bare URL, has its tools grouped by the part of their name before the first
 underscore: a tool `notes_addNote` is `notes add-note`. This suits one server that fronts several applications.
 
+### Running tools by path
+
+Use `-mcp-root /mcp` on the CLI or `Config.MCPRoot` in Go to expose the tools as executable files
+inside the computer. Set the root to the mountpoint when running the same script on
+[OpenAI mcpfs](https://github.com/openai/mcpfs/tree/48b359f59fb58b7d679594d42dadaa205fd2e62c).
+
+```sh
+root=/mcp
+"$root/search" --tools 'wiki'
+tool="$root/tools/read_wiki_structure"
+"$tool" --help
+"$tool" --repoName=wazero/wazero
+printf '%s\n' '{"repoName":"wazero/wazero"}' | "$tool"
+```
+
+Tool paths use the advertised tool name. Each named server also has `<server>/tools/`. When several
+servers advertise the same tool, the merged directory lists `tools/<server>:<tool>` for each.
+Give every server a name when projecting more than one. The directory is read-only. Executing a
+tool calls the connected server with the session's credentials. Reading a file or its help only
+inspects the tool.
+
+The executable accepts schema field names as `--name value` or `--name=value`, one positional JSON
+object, or JSON on stdin. Use `--pretty` for indented JSON and `--` to pass a tool field named
+`pretty` or `help`. Structured results preserve their envelope. A single unannotated text block
+prints verbatim. Other content blocks print as JSON, including binary data encoded in base64.
+Tool and RPC errors produce a JSON diagnostic on stdout and a failing exit status.
+
+Compatibility covers the tool directory and tool search. The computer refreshes its listing with
+the shell session. The Go MCP SDK decodes structured JSON numbers as float64 and treats an explicit
+`structuredContent: null` like an absent field. Use string IDs for integers that require exact
+precision. Resources, skills, kernel mounts and the Linux ioctl interface are outside this directory.
+
 ## More commands
 
 The `extra` package holds commands for everyday data and document work. `cmd/computer` includes them; the library
