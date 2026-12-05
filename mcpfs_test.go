@@ -25,6 +25,7 @@ func TestMCPToolPaths(t *testing.T) {
 		source("notes"), source("tools"),
 	}})
 	for script, want := range map[string]string{
+		`cd /catalog/tools && bash notes:notes_listNotes --minId=2`:           "notes:2",
 		`PATH=/catalog/tools:$PATH notes:notes_listNotes --minId=2`:           "notes:2",
 		`bash /catalog/notes/tools/notes_listNotes --minId=2`:                 "notes:2",
 		`/catalog/notes/tools/notes_listNotes --minId=2`:                      "notes:2",

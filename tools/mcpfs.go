@@ -93,7 +93,12 @@ func MountCatalog(root string, registry *commands.Registry, sources []Source, li
 	// gbash resolves a shebang interpreter from its command registry. The
 	// interpreter receives the script path as argv[0], even with a custom PATH.
 	// An explicit "bash <tool>" invocation re-enters through the same interpreter.
-	header := "#!/usr/bin/env " + driver + "\nexec \"$0\" \"$@\"\n"
+	header := "#!/usr/bin/env " + driver + `
+case "$0" in
+  /*) exec "$0" "$@" ;;
+  *)  exec "./$0" "$@" ;;
+esac
+`
 	for _, t := range listed {
 		name := component(t.Name)
 		canonical := path.Join(dirs[t.Source], "tools", name)
