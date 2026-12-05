@@ -23,7 +23,7 @@ type mcpfsUsageError string
 func (err mcpfsUsageError) Error() string { return string(err) }
 
 func parseToolArgs(tool Tool, args []string, stdin io.Reader) (json.RawMessage, bool, bool, error) {
-	options := mcpfsToolOptions(tool)
+	options := mcpfsToolOptions(mcpfsSchema(tool.InputSchema), false)
 	type field struct{ name, hint, value string }
 	var fields []field
 	var raw string
@@ -252,9 +252,21 @@ type mcpfsOptions struct {
 }
 
 func mcpfsSchema(schema any) map[string]any {
-	raw, err := json.Marshal(schema)
-	if err != nil || len(raw) > mcpfsMetadataLimit {
-		return nil
+	// Normalize Go-constructed schemas as JSON. For a large SDK listing, analyze
+	// its already decoded fields without copying descriptions or unused definitions.
+	if object, ok := schema.(map[string]any); ok {
+		remaining := mcpfsMetadataLimit
+		if !mcpfsHelpFits(object, &remaining, 0) {
+			return object
+		}
+	}
+	raw, ok := schema.(json.RawMessage)
+	if !ok {
+		var err error
+		raw, err = json.Marshal(schema)
+		if err != nil {
+			return nil
+		}
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
@@ -265,40 +277,56 @@ func mcpfsSchema(schema any) map[string]any {
 	return object
 }
 
-func mcpfsToolOptions(tool Tool) mcpfsOptions {
-	root := mcpfsSchema(tool.InputSchema)
-	options := mcpfsOptions{fallback: mcpfsJSONOnly, limited: true, empty: mcpfsEmptyInput(root)}
+func mcpfsToolOptions(root map[string]any, includeHelp bool) mcpfsOptions {
+	limited := mcpfsOptions{fallback: mcpfsJSONOnly, limited: true, empty: mcpfsEmptyInput(root)}
 	if root == nil {
-		return options
+		return limited
 	}
+	options := limited
 	options.hints = make(map[string]string)
 	options.required = make(map[string]bool)
 	options.descriptions = make(map[string]string)
 	composed := mcpfsComposed(root)
 	properties := make(map[string][]any)
+	work := mcpfsMetadataLimit
 	clauses := []map[string]any{root}
 	for i := 0; i < len(clauses); i++ {
 		clause := clauses[i]
 		for name, spec := range mcpfsMap(clause["properties"]) {
+			work -= len(name) + 1
+			if work < 0 {
+				return limited
+			}
 			properties[name] = append(properties[name], spec)
 		}
-		for _, item := range mcpfsArray(clause["required"]) {
-			if name, ok := item.(string); ok {
-				options.required[name] = true
+		if includeHelp {
+			for _, item := range mcpfsArray(clause["required"]) {
+				if name, ok := item.(string); ok {
+					options.required[name] = true
+				}
 			}
 		}
-		for _, item := range mcpfsArray(clause["allOf"]) {
+		children := mcpfsArray(clause["allOf"])
+		work -= len(children)
+		if work < 0 {
+			return limited
+		}
+		for _, item := range children {
 			clauses = append(clauses, mcpfsMap(item))
 		}
 	}
-	work := mcpfsMetadataLimit
-	tableSize := 0
 	for name, specs := range properties {
 		hint := mcpfsPropertyType(specs, root, composed, &work)
+		if work < 0 {
+			return limited
+		}
 		if name == "" || strings.ContainsAny(name, "=\x00") {
 			continue
 		}
 		options.hints[name] = hint
+		if !includeHelp {
+			continue
+		}
 		for _, spec := range specs {
 			if description, ok := mcpfsMap(spec)["description"].(string); ok {
 				options.descriptions[name] = description
@@ -313,13 +341,15 @@ func mcpfsToolOptions(tool Tool) mcpfsOptions {
 			options.fallback = mcpfsPropertyType([]any{root["additionalProperties"]}, root, false, &work)
 		}
 	}
+	// Count the generated shell cases, including the fallback and quoted names.
+	tableSize := len("*) value_type='' ;;\n") + len(options.fallback)
 	for name, hint := range options.hints {
 		if hint != options.fallback {
-			tableSize += len(name) + len(hint) + 24
+			tableSize += len("'') value_type='' ;;\n") + len(name) + 3*strings.Count(name, "'") + len(hint)
 		}
 	}
 	if work < 0 || tableSize > mcpfsMetadataLimit {
-		return mcpfsOptions{fallback: mcpfsJSONOnly, empty: options.empty, limited: true}
+		return limited
 	}
 	options.limited = false
 	return options
@@ -444,7 +474,10 @@ func mcpfsDirectType(node, root map[string]any, budget, work *int) string {
 		}
 	default:
 		if ref, ok := node["$ref"].(string); ok && strings.HasPrefix(ref, "#") {
-			*work -= len(ref)
+			*work -= len(ref) - 1
+			if *work < 0 {
+				return ""
+			}
 			return mcpfsInferType(mcpfsMap(mcpfsPointer(root, ref[1:])), root, budget, work)
 		}
 		choices := mcpfsArray(node["oneOf"])
@@ -487,6 +520,11 @@ func mcpfsSchemaValueType(value any) string {
 		return "boolean"
 	case json.Number:
 		return mcpfsJSONType([]byte(v))
+	case float64:
+		number, _ := json.Marshal(v)
+		if len(number) > 0 {
+			return mcpfsJSONType(number)
+		}
 	case string:
 		return "string"
 	case []any:
@@ -531,10 +569,49 @@ func mcpfsPointer(root any, path string) any {
 	return root
 }
 
+// Check the size of decoded MCP metadata before marshaling or sorting it for display.
+func mcpfsHelpFits(value any, remaining *int, depth int) bool {
+	*remaining -= 1
+	if depth > 128 || *remaining < 0 {
+		return false
+	}
+	switch v := value.(type) {
+	case string:
+		*remaining -= len(v)
+	case json.RawMessage:
+		*remaining -= len(v)
+	case map[string]any:
+		for key, child := range v {
+			*remaining -= len(key)
+			if !mcpfsHelpFits(child, remaining, depth+1) {
+				return false
+			}
+		}
+	case []any:
+		for _, child := range v {
+			if !mcpfsHelpFits(child, remaining, depth+1) {
+				return false
+			}
+		}
+	case []string:
+		for _, child := range v {
+			*remaining -= 1 + len(child)
+			if *remaining < 0 {
+				return false
+			}
+		}
+	}
+	return *remaining >= 0
+}
+
 func toolHelp(tool Tool) string {
-	options := mcpfsToolOptions(tool)
 	const short = "USAGE\n  Pass a JSON object as an argument or pipe it on stdin.\n  Use --pretty to indent JSON output.\n\nDetailed help omitted because the tool metadata exceeds the display or option limit.\n"
-	if options.limited || len(tool.Description)+len(tool.Name) > mcpfsMetadataLimit {
+	remaining := mcpfsMetadataLimit - len(tool.Description) - len(tool.Name)
+	if !mcpfsHelpFits(tool.InputSchema, &remaining, 0) || !mcpfsHelpFits(tool.OutputSchema, &remaining, 0) {
+		return short
+	}
+	options := mcpfsToolOptions(mcpfsSchema(tool.InputSchema), true)
+	if options.limited {
 		return short
 	}
 	var help strings.Builder
@@ -559,11 +636,6 @@ func toolHelp(tool Tool) string {
 	help.WriteString("\nOPTIONS\n  --help  Show this page.\n  --pretty[=true|false]  Indent JSON output. JSON defaults to one compact line.\n  --  Pass remaining options to the tool. Use -- --pretty=VALUE or -- --help=VALUE.\n\nINPUT SCHEMA\n")
 	if needsJSON {
 		help.WriteString("  Use a JSON object for inputs without a named option.\n")
-		schema, err := json.Marshal(tool.InputSchema)
-		if err != nil || len(schema) > mcpfsMetadataLimit-help.Len() {
-			return short
-		}
-		fmt.Fprintf(&help, "  %s\n", mcpfsVisible(string(schema)))
 	}
 	if options.empty {
 		help.WriteString("  No declared parameters. A call with no input sends {}.\n")
@@ -598,6 +670,11 @@ func toolHelp(tool Tool) string {
 	case mcpfsForbidden:
 		help.WriteString("  The schema forbids additional properties.\n")
 	}
+	schema, err := json.Marshal(tool.InputSchema)
+	if err != nil || len(schema) > mcpfsMetadataLimit-help.Len()-3 {
+		return short
+	}
+	fmt.Fprintf(&help, "  %s\n", mcpfsVisible(string(schema)))
 	help.WriteString("\nOUTPUT SCHEMA\n")
 	if tool.OutputSchema == nil {
 		help.WriteString("  No output schema supplied.\n")
