@@ -81,6 +81,13 @@ expect() {
         exit 1
     fi
 }
+expect_output() {
+    local want=$1 actual
+    shift
+    # Keep trailing newlines inside the substitution and propagate a failed command.
+    actual=$("$@" && printf '.') || return $?
+    expect "$want." "$actual" "$*"
+}
 status() {
     expected=$1
     shift
@@ -91,26 +98,28 @@ status() {
 SH
 )
 discovery=$(cat <<'SH'
-expect $'tools/alpha:do_stuff\ntools/beta:do_stuff' "$("$root/search" --tools DO_STUFF)" 'merged search order'
-expect 'tools/alpha_only' "$("$root/search" alpha_only)" 'unique tool search'
-expect '' "$("$root/search" --skills do_stuff)" 'scope with no entries'
+expect_output $'tools/alpha:do_stuff\ntools/beta:do_stuff\n' "$root/search" --tools DO_STUFF
+expect_output $'tools/alpha_only\n' "$root/search" alpha_only
+expect_output '' "$root/search" --skills do_stuff
 status 1 "$root/search" --unknown
 status 0 "$root/search" --help
 status 0 test -x "$root/alpha/tools/do_stuff"
 status 1 test -e "$root/tools/do_stuff"
-[[ $(cat "$root/alpha/tools/do_stuff") == *"Return the arguments"* ]]
-[[ $("$root/tools/alpha:do_stuff" --help) == *"An item count."* ]]
+manual=$(cat "$root/alpha/tools/do_stuff")
+[[ $manual == *"Return the arguments"* ]]
+help=$("$root/tools/alpha:do_stuff" --help)
+[[ $help == *"An item count."* ]]
 SH
 )
 calls=$(cat <<'SH'
-expect '{"fixture":"alpha:do_stuff","foo":7}' "$("$root/alpha/tools/do_stuff" --foo 7)" 'named tool flags'
-expect '{"enabled":true,"fixture":"beta:do_stuff"}' "$(printf '%s' '{"enabled":true}' | "$root/tools/beta:do_stuff" -)" 'piped JSON'
-expect '{"fixture":"beta:beta_only","value":"text"}' "$("$root/tools/beta_only" '{"value":"text"}')" 'positional JSON'
-expect $'{\n  "fixture": "alpha:do_stuff",\n  "pretty": false\n}' "$("$root/tools/alpha:do_stuff" --pretty -- --pretty=false)" 'local and remote pretty flags'
-expect $'first\nsecond\r\nlast!' "$("$root/tools/beta:result_format" --value=text && printf '!')" 'verbatim text including line endings'
+expect_output $'{"fixture":"alpha:do_stuff","foo":7}\n' "$root/alpha/tools/do_stuff" --foo 7
+printf '%s' '{"enabled":true}' | expect_output $'{"enabled":true,"fixture":"beta:do_stuff"}\n' "$root/tools/beta:do_stuff" -
+expect_output $'{"fixture":"beta:beta_only","value":"text"}\n' "$root/tools/beta_only" '{"value":"text"}'
+expect_output $'{\n  "fixture": "alpha:do_stuff",\n  "pretty": false\n}\n' "$root/tools/alpha:do_stuff" --pretty -- --pretty=false
+expect_output $'first\nsecond\r\nlast' "$root/tools/beta:result_format" --value=text
 status 2 "$root/tools/alpha:do_stuff" --foo
 status 1 "$root/tools/alpha:do_stuff" --foo=bad
-expect '{"fixture":"beta:bad/tool"}' "$("$root/beta/tools/bad%2Ftool" </dev/null)" 'encoded name and empty invocation'
+expect_output $'{"fixture":"beta:bad/tool"}\n' "$root/beta/tools/bad%2Ftool" </dev/null
 got=0
 failure=$("$root/tools/alpha:fail" '{}') || got=$?
 expect 1 "$got" 'tool error exit status'
