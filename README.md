@@ -190,7 +190,8 @@ tool calls the connected server with the session's credentials. Reading a file o
 inspects the tool.
 
 The executable accepts schema field names as `--name value` or `--name=value`, one positional JSON
-object, or JSON on stdin. Use `--pretty` for indented JSON and `--` to pass a tool field named
+object, or JSON on stdin. For complex schemas, help shows which fields accept named options.
+If the option table exceeds its limit, pass a JSON object. Use `--pretty` for indented JSON and `--` to pass a tool field named
 `pretty` or `help`. Structured results preserve their envelope. A single unannotated text block
 prints verbatim. Other content blocks print as JSON, including binary data encoded in base64.
 Tool and RPC errors produce a JSON diagnostic on stdout and a failing exit status.

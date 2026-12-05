@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -99,5 +100,13 @@ func TestMCPFSArgumentsEmptyObject(t *testing.T) {
 	}
 	if _, _, _, err := parseToolArgs(tool, []string{"-"}, nil); err == nil {
 		t.Fatal("explicit stdin without an object succeeded")
+	}
+}
+
+func TestMCPFSArgumentsHelpForConditionalInput(t *testing.T) {
+	tl := Tool{Tool: &mcp.Tool{Name: "find", InputSchema: json.RawMessage(`{"type":"object","oneOf":[{"required":["id"]},{"required":["name"]}]}`)}}
+	manual := toolHelp(tl)
+	if !strings.Contains(manual, `"required":["id"]`) || !strings.Contains(manual, `"required":["name"]`) {
+		t.Fatalf("help omits the alternatives for JSON input:\n%s", manual)
 	}
 }

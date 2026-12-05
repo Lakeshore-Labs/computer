@@ -538,6 +538,11 @@ func toolHelp(tool Tool) string {
 	help.WriteString("\nOPTIONS\n  --help  Show this page.\n  --pretty[=true|false]  Indent JSON output. JSON defaults to one compact line.\n  --  Pass remaining options to the tool. Use -- --pretty=VALUE or -- --help=VALUE.\n\nINPUT SCHEMA\n")
 	if needsJSON {
 		help.WriteString("  Use a JSON object for inputs without a named option.\n")
+		schema, err := json.Marshal(tool.InputSchema)
+		if err != nil || len(schema) > mcpfsMetadataLimit-help.Len() {
+			return short
+		}
+		fmt.Fprintf(&help, "  %s\n", mcpfsVisible(string(schema)))
 	}
 	if options.empty {
 		help.WriteString("  No declared parameters. A call with no input sends {}.\n")
