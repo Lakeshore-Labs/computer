@@ -1,0 +1,4 @@
+The mcpfs tool directory and its conformance checks adapt the tool interface of
+OpenAI mcpfs (https://github.com/openai/mcpfs), under the Apache License 2.0.
+
+Copyright 2026, OpenAI
