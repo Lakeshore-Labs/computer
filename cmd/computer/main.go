@@ -119,6 +119,7 @@ func run(ctx context.Context) error {
 	var mounts, allow, servers list
 	flag.Var(&mounts, "mount", "a host directory, seen in the computer at the same path, or host:guest to name another; add :ro for read-only; repeatable")
 	flag.Var(&allow, "allow-url", "a URL prefix curl may fetch; repeatable; none gives the computer no network")
+	mcpRoot := flag.String("mcp-root", "", "a guest directory for mcpfs-style tool files and catalog search")
 	workDir := flag.String("workdir", "", "where commands start; the first mount when empty")
 	flag.Var(&servers, "mcp", "an MCP server whose tools become commands: name=URL, or name='command arguments' for a server started as a program and spoken to on its standard streams, each one command of that name; or a bare URL, to group its tools by the prefix of their names; repeatable; a bearer token for a URL is read from COMPUTER_MCP_TOKEN_<NAME>, with a hyphen as an underscore, or COMPUTER_MCP_TOKEN for a bare URL")
 	python := flag.String("python", "", "a directory holding a wasi-python release, laid out as computer.LoadPython reads it, in place of the one built in")
@@ -137,7 +138,7 @@ func run(ctx context.Context) error {
 		mounts, listed = append(mounts, f...), named
 	}
 
-	cfg := computer.Config{WorkDir: *workDir, Commands: extra.Commands()}
+	cfg := computer.Config{MCPRoot: *mcpRoot, WorkDir: *workDir, Commands: extra.Commands()}
 	if len(allow) > 0 {
 		cfg.Options = append(cfg.Options, gbash.WithNetwork(&gbash.NetworkConfig{AllowedURLPrefixes: allow, DenyPrivateRanges: true}))
 	}

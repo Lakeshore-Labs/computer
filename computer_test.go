@@ -84,6 +84,19 @@ func newComputer(t *testing.T, cfg Config) *Computer {
 	return c
 }
 
+func TestRuntimeOptionCanReadMounts(t *testing.T) {
+	var c *Computer
+	c = newComputer(t, Config{Options: []gbash.Option{func(*gbash.Config) error {
+		if len(c.Mounts()) == 0 {
+			return errors.New("no mounts during runtime setup")
+		}
+		return nil
+	}}})
+	if _, err := c.Session(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestAToolIsACommand(t *testing.T) {
 	c := newComputer(t, Config{Tools: testTools(t, listNotes)})
 	if got := run(t, c, "notes list-notes --min-id 2 | jq -r '.[].title' | sort | tr '\\n' ' '"); got != "second third" {

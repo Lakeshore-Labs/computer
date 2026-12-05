@@ -48,6 +48,7 @@ type Config struct {
 	Hostname string             // the computer's name: what hostname and uname -n print, and $HOSTNAME; gbash's own default when empty
 	Group    string             // the user's group: $GROUP, and what id and a file's listing name; gbash's own default when empty
 	Commands []commands.Command // commands beyond the shell's own
+	MCPRoot  string             // optional absolute guest directory for mcpfs-style tool files and catalog search
 	Tools    []tools.Source     // the MCP servers whose tools become commands and the Python package `tools`
 	Python   *Python            // python3; nil for none
 	// Options are further gbash options, applied last: gbash.WithHTTPAccess or WithNetwork for curl, which the
@@ -181,6 +182,9 @@ type Computer struct {
 	// opened are the host directories among the mounts, opened by New and closed by Close.
 	opened []io.Closer
 
+	// Runtime options can inspect Mounts while Session holds mu.
+	mountsMu sync.Mutex
+
 	mu      sync.Mutex
 	listed  [sha256.Size]byte // the tools the session was built from
 	written [sha256.Size]byte // the tools the Python package was last written from
@@ -216,6 +220,17 @@ func New(cfg Config) (_ *Computer, err error) {
 	if cfg.Python != nil {
 		c.cfg.Mounts = append(c.cfg.Mounts, Mount{Guest: pythonLib, Host: filepath.Join(cfg.Python.dir, "lib"), ReadOnly: true},
 			Mount{Guest: pythonSite, Host: c.site, ReadOnly: true})
+	}
+	if root := cfg.MCPRoot; root != "" {
+		if !path.IsAbs(root) || root == "/" || path.Clean(root) != root || strings.TrimSpace(root) != root || strings.ContainsRune(root, 0) {
+			return nil, fmt.Errorf("computer: MCPRoot must be a clean absolute directory other than /: %q", root)
+		}
+		for _, m := range c.cfg.Mounts {
+			if m.Guest == root || strings.HasPrefix(m.Guest, root+"/") {
+				return nil, fmt.Errorf("computer: MCPRoot %s overlaps mount %s", root, m.Guest)
+			}
+		}
+		c.cfg.Mounts = append(c.cfg.Mounts, Mount{Guest: root, FS: afero.NewReadOnlyFs(afero.NewMemMapFs()), ReadOnly: true})
 	}
 	// Each host directory is opened once, so that the shell and every program are given the one filesystem.
 	for i, m := range c.cfg.Mounts {
@@ -276,7 +291,11 @@ func shellMounts(mounts []Mount, at string) []gbfs.MountConfig {
 }
 
 // Mounts is every directory the computer mounts, the caller's and its own.
-func (c *Computer) Mounts() []Mount { return c.cfg.Mounts }
+func (c *Computer) Mounts() []Mount {
+	c.mountsMu.Lock()
+	defer c.mountsMu.Unlock()
+	return slices.Clone(c.cfg.Mounts)
+}
 
 // Close removes what the computer keeps on the host. The caller's mounts are the caller's and stay.
 func (c *Computer) Close() error {
@@ -340,7 +359,8 @@ func (c *Computer) Session(ctx context.Context) (*gbash.Session, error) {
 		return nil, err
 	}
 	if sum := digest(listed); c.session == nil || sum != c.listed {
-		opts, err := c.options(listed)
+		mounts := slices.Clone(c.cfg.Mounts)
+		opts, err := c.options(listed, mounts)
 		if err != nil {
 			return nil, err
 		}
@@ -353,6 +373,9 @@ func (c *Computer) Session(ctx context.Context) (*gbash.Session, error) {
 			return nil, err
 		}
 		c.session, c.runtime, c.listed = s, rt, sum
+		c.mountsMu.Lock()
+		c.cfg.Mounts = mounts
+		c.mountsMu.Unlock()
 	}
 	return c.session, nil
 }
@@ -405,16 +428,15 @@ func (c *Computer) Options(ctx context.Context) ([]gbash.Option, error) {
 	if err != nil {
 		return nil, err
 	}
-	return c.options(listed)
+	return c.options(listed, slices.Clone(c.cfg.Mounts))
 }
 
-func (c *Computer) options(listed []tools.Tool) ([]gbash.Option, error) {
+func (c *Computer) options(listed []tools.Tool, mounts []Mount) ([]gbash.Option, error) {
 	registry := gbash.DefaultRegistry()
 	// gbash's optional commands, except its python (a subset, and native code) and its nodejs (not yet safe).
 	if err := errors.Join(awk.Register(registry), htmltomarkdown.Register(registry), jq.Register(registry), sqlite3.Register(registry), yq.Register(registry)); err != nil {
 		return nil, err
 	}
-	mounts := c.cfg.Mounts
 	custom := c.cfg.Commands
 	if c.cfg.Python != nil {
 		if sum := digest(listed); sum != c.written {
@@ -447,6 +469,14 @@ func (c *Computer) options(listed []tools.Tool) ([]gbash.Option, error) {
 			return nil, err
 		}
 		names = append(names, name)
+	}
+	if c.cfg.MCPRoot != "" {
+		fs, err := tools.MountCatalog(c.cfg.MCPRoot, registry, c.cfg.Tools, listed)
+		if err != nil {
+			return nil, err
+		}
+		// New reserves the final mount for this runtime’s catalog.
+		mounts[len(mounts)-1].FS = fs
 	}
 	c.calling, c.modules = names, tools.Modules(sorted)
 	writable := []string{"/dev/null"} // gbash's own device, which a redirect to nowhere writes
@@ -516,6 +546,10 @@ func (c *Computer) About(toolCommands, toolModules []string) string {
 	b.WriteString(".")
 	if c.cfg.Python != nil {
 		b.WriteString(" python3 has numpy, pandas, scipy, scikit-learn, statsmodels, matplotlib, seaborn, Pillow, lxml, openpyxl, xlsxwriter, python-docx, python-pptx, pypdf, pdfplumber and reportlab; it has no network, threads or subprocesses.")
+	}
+	if c.cfg.MCPRoot != "" {
+		search, _ := syntax.Quote(path.Join(c.cfg.MCPRoot, "search"), syntax.LangBash)
+		fmt.Fprintf(&b, "\nSearch for MCP tools with %s --tools QUERY. Run a matching path under %s with --help for its arguments.", search, c.cfg.MCPRoot)
 	}
 	if len(toolCommands) > 0 {
 		fmt.Fprintf(&b, "\nThese commands call tools: %s. Run one with --help to see its tools, and `<command> <tool> --help` for a tool's arguments. A tool prints its result as text or JSON.", strings.Join(toolCommands, ", "))
