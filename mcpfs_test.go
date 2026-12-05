@@ -25,6 +25,8 @@ func TestMCPToolPaths(t *testing.T) {
 		source("notes"), source("tools"),
 	}})
 	for script, want := range map[string]string{
+		`PATH=/catalog/tools:$PATH notes:notes_listNotes --minId=2`:           "notes:2",
+		`bash /catalog/notes/tools/notes_listNotes --minId=2`:                 "notes:2",
 		`/catalog/notes/tools/notes_listNotes --minId=2`:                      "notes:2",
 		`/catalog/tools/notes:notes_listNotes '{"minId":2}'`:                  "notes:2",
 		`printf '{"minId":2}' | /catalog/~server-tools/tools/notes_listNotes`: "tools:2",
@@ -62,8 +64,8 @@ func TestMCPToolDirectoryRefresh(t *testing.T) {
 	}
 }
 
-func TestMCPToolPathsUseStartupPATH(t *testing.T) {
-	for _, bin := range []string{"/bin", "/tool's bin"} {
+func TestMCPToolPathsWithCustomPATH(t *testing.T) {
+	for _, bin := range []string{"/bin", "/tool's bin", "::"} {
 		t.Run(bin, func(t *testing.T) {
 			c := newComputer(t, Config{MCPRoot: "/mcp", Tools: testTools(t, countTasks),
 				Options: []gbash.Option{gbash.WithBaseEnv(map[string]string{"PATH": bin})}})
