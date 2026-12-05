@@ -311,6 +311,13 @@ go test .
 
 The tests use the embedded Python, unless `PYTHON_DIR` names an unpacked release.
 
+On Linux with FUSE, run the same discovery and invocation checks against a built computer and
+the [mcpfs reference revision](https://github.com/openai/mcpfs/tree/48b359f59fb58b7d679594d42dadaa205fd2e62c).
+
+```sh
+scripts/test-mcpfs.sh ./computer ../mcpfs ../mcpfs/target/release/mcpfs-fusefs
+```
+
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).

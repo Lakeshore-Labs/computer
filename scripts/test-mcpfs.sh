@@ -106,6 +106,11 @@ calls=$(cat <<'SH'
 expect '{"fixture":"alpha:do_stuff","foo":7}' "$("$root/alpha/tools/do_stuff" --foo 7)" 'named tool flags'
 expect '{"enabled":true,"fixture":"beta:do_stuff"}' "$(printf '%s' '{"enabled":true}' | "$root/tools/beta:do_stuff" -)" 'piped JSON'
 expect '{"fixture":"beta:beta_only","value":"text"}' "$("$root/tools/beta_only" '{"value":"text"}')" 'positional JSON'
+expect $'{\n  "fixture": "alpha:do_stuff",\n  "pretty": false\n}' "$("$root/tools/alpha:do_stuff" --pretty -- --pretty=false)" 'local and remote pretty flags'
+expect $'first\nsecond\r\nlast!' "$("$root/tools/beta:result_format" --value=text && printf '!')" 'verbatim text including line endings'
+status 2 "$root/tools/alpha:do_stuff" --foo
+status 1 "$root/tools/alpha:do_stuff" --foo=bad
+expect '{"fixture":"beta:bad/tool"}' "$("$root/beta/tools/bad%2Ftool" </dev/null)" 'encoded name and empty invocation'
 got=0
 failure=$("$root/tools/alpha:fail" '{}') || got=$?
 expect 1 "$got" 'tool error exit status'
@@ -139,8 +144,8 @@ for label in fuse computer; do
 done
 run_both "$calls" 'tool invocation'
 for label in fuse computer; do
-    diff -u <(printf '%s\n' do_stuff fail) "$work/$label-alpha"
-    diff -u <(printf '%s\n' do_stuff beta_only rpc_error) "$work/$label-beta"
+    diff -u <(printf '%s\n' do_stuff do_stuff fail) "$work/$label-alpha"
+    diff -u <(printf '%s\n' do_stuff beta_only result_format bad/tool rpc_error) "$work/$label-beta"
 done
 "$python" - "$work/fuse.out" "$work/computer.out" <<'PYTEST'
 import json
