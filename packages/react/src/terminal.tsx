@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { Terminal as XTerm, type ITheme } from "@xterm/xterm"
 import { FitAddon } from "@xterm/addon-fit"
 
-import { commandEnded, resize, socketUrl, theme } from "./protocol"
+import { commandEnded, resize, socketUrl } from "./protocol"
 
 export type TerminalProps = {
   /** The WebSocket of computer.TerminalHandler: ws: or wss:, or a path, which is from the page's origin. */
@@ -10,34 +10,67 @@ export type TerminalProps = {
   className?: string
   /** Called when a command at the prompt ends, with its exit code: 130 for one ended by Ctrl-C. */
   onCommandEnd?: (exitCode: number) => void
-  /** The terminal's colours, as a host's theme has them, kept as one object while they hold; without it, light or
-   * dark as the page's dark class is. */
+  /** Colours over those of its CSS, such as the ANSI palette's; kept as one object while they hold. */
   theme?: ITheme
 }
 
-const dark = () => document.documentElement.classList.contains("dark")
+// The colours its CSS gives the Terminal, as terminal.css's probe holds them.
+function colorsOf(probe: HTMLElement): ITheme {
+  const s = getComputedStyle(probe)
+  return {
+    background: rgba(s.backgroundColor),
+    foreground: rgba(s.color),
+    cursor: rgba(s.borderTopColor),
+    cursorAccent: rgba(s.backgroundColor),
+    selectionBackground: rgba(s.borderBottomColor),
+  }
+}
 
-/** Terminal is a computer's prompt in the page: it fills its parent, takes the host's colours or follows the page's
- * dark class, and when the connection closes offers to connect again, which it does only when asked. Its styles are
- * xterm.js's: import "@lakeshore-labs/computer-react/terminal.css" once. */
+// A CSS colour as rgba(), which xterm.js reads in any alpha: the browser gives oklch() or color() as a theme writes
+// it, and xterm.js reads those only opaque.
+let pixel: CanvasRenderingContext2D | null | undefined
+function rgba(color: string): string {
+  pixel ??= document.createElement("canvas").getContext("2d", { willReadFrequently: true })
+  if (!pixel) return color
+  pixel.clearRect(0, 0, 1, 1)
+  pixel.fillStyle = color
+  pixel.fillRect(0, 0, 1, 1)
+  const [r, g, b, a] = pixel.getImageData(0, 0, 1, 1).data
+  return `rgba(${r}, ${g}, ${b}, ${+(a / 255).toFixed(3)})`
+}
+
+/** Terminal is a computer's prompt in the page: it fills its parent, and when the connection closes offers to connect
+ * again, which it does only when asked. It draws in its CSS's colours, the --terminal-* properties, which default to
+ * the theme's --background, --foreground and --primary, and follows them as they change. Its styles are in
+ * "@lakeshore-labs/computer-react/terminal.css": import it once. */
 export function Terminal({ url, className, onCommandEnd, theme: given }: TerminalProps) {
   const parent = useRef<HTMLDivElement>(null)
   const ended = useRef(onCommandEnd)
   const [connection, setConnection] = useState(0) // a new one connects again
   const [closed, setClosed] = useState(false)
-  const [isDark, setDark] = useState(dark)
+  const probe = useRef<HTMLSpanElement>(null)
+  const [css, setCss] = useState<ITheme>({})
   const term = useRef<XTerm | null>(null)
 
   useEffect(() => {
     ended.current = onCommandEnd
   }, [onCommandEnd])
 
-  useEffect(() => {
-    const themed = new MutationObserver(() => setDark(dark()))
-    themed.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] })
-    return () => themed.disconnect()
+  useLayoutEffect(() => {
+    const element = probe.current
+    if (!element) return
+    // Read when a change has ended, not as it starts, when the probe still holds the old colours; several properties
+    // change at once, so a read is kept only when it differs.
+    const read = () =>
+      setCss((was) => {
+        const now = colorsOf(element)
+        return JSON.stringify(now) === JSON.stringify(was) ? was : now
+      })
+    read()
+    element.addEventListener("transitionend", read)
+    return () => element.removeEventListener("transitionend", read)
   }, [])
-  const colors = useMemo(() => given ?? theme(isDark), [given, isDark])
+  const colors = useMemo(() => ({ ...css, ...given }), [css, given])
   // Read by a terminal made again on reconnecting; set before the first is made, as this effect runs before that one.
   const shown = useRef(colors)
   useEffect(() => {
@@ -102,18 +135,18 @@ export function Terminal({ url, className, onCommandEnd, theme: given }: Termina
   }, [url, connection])
 
   return (
-    <div className={className} style={{ position: "relative", width: "100%", height: "100%", overflow: "hidden", background: colors.background }}>
+    <div className={className ? `computer-terminal ${className}` : "computer-terminal"} style={{ width: "100%", height: "100%" }}>
+      <span ref={probe} className="computer-terminal-colors" aria-hidden="true" />
       <div ref={parent} style={{ position: "absolute", inset: 4 }} />
       {closed && (
-        <div style={{ position: "absolute", right: 12, bottom: 12, display: "flex", gap: 8, alignItems: "center", font: "13px system-ui, sans-serif" }}>
-          <span style={{ opacity: 0.7, color: colors.foreground }}>Disconnected</span>
+        <div className="computer-terminal-closed">
+          <span>Disconnected</span>
           <button
             type="button"
             onClick={() => {
               setClosed(false)
               setConnection((n) => n + 1)
             }}
-            style={{ font: "inherit", padding: "4px 10px", borderRadius: 6, border: "1px solid #8888", background: "transparent", color: colors.foreground, cursor: "pointer" }}
           >
             Reconnect
           </button>
