@@ -22,10 +22,3 @@ export function commandEnded(data: string): number | undefined {
 export function resize(cols: number, rows: number): string {
   return JSON.stringify({ cols, rows })
 }
-
-/** theme is the terminal's colours, light or dark as the page is. */
-export function theme(dark: boolean) {
-  return dark
-    ? { background: "#0b0b0c", foreground: "#e6e6e6", cursor: "#e6e6e6", selectionBackground: "#3a3d41" }
-    : { background: "#ffffff", foreground: "#1f2328", cursor: "#1f2328", selectionBackground: "#c8d7f1", cyan: "#0b7285" }
-}
