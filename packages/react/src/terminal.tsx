@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react"
-import { Terminal as XTerm } from "@xterm/xterm"
+import { useEffect, useMemo, useRef, useState } from "react"
+import { Terminal as XTerm, type ITheme } from "@xterm/xterm"
 import { FitAddon } from "@xterm/addon-fit"
 
 import { commandEnded, resize, socketUrl, theme } from "./protocol"
@@ -10,14 +10,17 @@ export type TerminalProps = {
   className?: string
   /** Called when a command at the prompt ends, with its exit code: 130 for one ended by Ctrl-C. */
   onCommandEnd?: (exitCode: number) => void
+  /** The terminal's colours, as a host's theme has them, kept as one object while they hold; without it, light or
+   * dark as the page's dark class is. */
+  theme?: ITheme
 }
 
 const dark = () => document.documentElement.classList.contains("dark")
 
-/** Terminal is a computer's prompt in the page: it fills its parent, follows the page's dark class, and when the
- * connection closes offers to connect again, which it does only when asked. Its styles are xterm.js's: import
- * "@lakeshore-labs/computer-react/terminal.css" once. */
-export function Terminal({ url, className, onCommandEnd }: TerminalProps) {
+/** Terminal is a computer's prompt in the page: it fills its parent, takes the host's colours or follows the page's
+ * dark class, and when the connection closes offers to connect again, which it does only when asked. Its styles are
+ * xterm.js's: import "@lakeshore-labs/computer-react/terminal.css" once. */
+export function Terminal({ url, className, onCommandEnd, theme: given }: TerminalProps) {
   const parent = useRef<HTMLDivElement>(null)
   const ended = useRef(onCommandEnd)
   const [connection, setConnection] = useState(0) // a new one connects again
@@ -34,9 +37,13 @@ export function Terminal({ url, className, onCommandEnd }: TerminalProps) {
     themed.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] })
     return () => themed.disconnect()
   }, [])
+  const colors = useMemo(() => given ?? theme(isDark), [given, isDark])
+  // Read by a terminal made again on reconnecting; set before the first is made, as this effect runs before that one.
+  const shown = useRef(colors)
   useEffect(() => {
-    if (term.current) term.current.options.theme = theme(isDark)
-  }, [isDark])
+    shown.current = colors
+    if (term.current) term.current.options.theme = colors
+  }, [colors])
 
   useEffect(() => {
     const element = parent.current
@@ -45,7 +52,7 @@ export function Terminal({ url, className, onCommandEnd }: TerminalProps) {
       cursorBlink: true,
       fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace',
       fontSize: 13,
-      theme: theme(dark()),
+      theme: shown.current,
     })
     const fit = new FitAddon()
     xterm.loadAddon(fit)
@@ -94,7 +101,6 @@ export function Terminal({ url, className, onCommandEnd }: TerminalProps) {
     }
   }, [url, connection])
 
-  const colors = theme(isDark)
   return (
     <div className={className} style={{ position: "relative", width: "100%", height: "100%", overflow: "hidden", background: colors.background }}>
       <div ref={parent} style={{ position: "absolute", inset: 4 }} />
