@@ -124,7 +124,8 @@ yours. Importing the CSS from code needs your bundler's types for it, such as Vi
 `compilerOptions.types` (TypeScript 6 otherwise reports TS2882); an `@import` in your CSS needs none. The terminal
 fills its parent and offers to reconnect when the connection closes. It draws in the `--terminal-background`,
 `--terminal-foreground`, `--terminal-cursor` and `--terminal-selection` of its CSS, which default to a shadcn theme's
-`--background`, `--foreground` and `--primary`, or to light, and dark under a `dark` class; it follows them as they
+`--background`, `--foreground` and `--primary`, or to light, and dark under a `dark` class; a host sets them anywhere
+above it, its own rules win over the library's, and it follows them as they
 change, and its `theme` prop, xterm.js's, sets any colour over them, such as the ANSI palette. A command's end reaches `onCommandEnd` as OSC 133's `D` mark, which the prompt writes after each command. Its tests
 run on Node 22.18 or later, which runs TypeScript.
 

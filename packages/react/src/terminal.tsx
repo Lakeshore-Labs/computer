@@ -58,20 +58,33 @@ export function Terminal({ url, className, onCommandEnd, theme: given }: Termina
 
   useLayoutEffect(() => {
     const element = probe.current
-    if (!element) return
-    // Read when a change has ended, not as it starts, when the probe still holds the old colours; several properties
-    // change at once, so a read is kept only when it differs.
+    const root = element?.parentElement
+    if (!element || !root) return
+    // Several properties change at once, and the signals below overlap, so a read is kept only when it differs.
     const read = () =>
       setCss((was) => {
         const now = colorsOf(element)
         return JSON.stringify(now) === JSON.stringify(was) ? was : now
       })
     read()
+    // The probe's transition ends on any change of its colours, read then and not as it starts, when it still holds
+    // the old ones.
     element.addEventListener("transitionend", read)
-    return () => element.removeEventListener("transitionend", read)
+    // No transition runs where a host turns transitions off, or for a change made while the terminal was not shown:
+    // a class or style changed above it, and its being shown again, are read too.
+    const changed = new MutationObserver(read)
+    for (let e: Element | null = root.parentElement; e; e = e.parentElement)
+      changed.observe(e, { attributes: true, attributeFilter: ["class", "style"] })
+    const shown = new ResizeObserver(read)
+    shown.observe(root)
+    return () => {
+      element.removeEventListener("transitionend", read)
+      changed.disconnect()
+      shown.disconnect()
+    }
   }, [])
   const colors = useMemo(() => ({ ...css, ...given }), [css, given])
-  // Read by a terminal made again on reconnecting; set before the first is made, as this effect runs before that one.
+  // The colours a terminal is made in, on reconnecting; the first is made before its CSS is read and takes it then.
   const shown = useRef(colors)
   useEffect(() => {
     shown.current = colors

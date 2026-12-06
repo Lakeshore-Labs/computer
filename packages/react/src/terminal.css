@@ -1,41 +1,42 @@
 /* The Terminal's styles, which it needs: a host imports this once, from its CSS or its code. */
 @import "@xterm/xterm/css/xterm.css";
 
-/* The Terminal's colours. A host sets these on it or an ancestor, or its theme's --background, --foreground and
-   --primary, which they default to; without either, light, or dark under a `dark` class. */
-.computer-terminal {
-  --terminal-background: var(--background, #ffffff);
-  --terminal-foreground: var(--foreground, #1f2328);
-  --terminal-cursor: var(--primary, var(--terminal-foreground));
-  --terminal-selection: color-mix(in srgb, var(--terminal-cursor) 30%, transparent);
+/* The Terminal's colours: a host sets --terminal-background, --terminal-foreground, --terminal-cursor and
+   --terminal-selection anywhere above it, or its theme's --background, --foreground and --primary, which they default
+   to; without either, light, or dark under a `dark` class. The library's rules are in :where(), so a host's win. */
+:where(.computer-terminal) {
+  --_terminal-background: var(--terminal-background, var(--background, #ffffff));
+  --_terminal-foreground: var(--terminal-foreground, var(--foreground, #1f2328));
+  --_terminal-cursor: var(--terminal-cursor, var(--primary, var(--_terminal-foreground)));
+  --_terminal-selection: var(--terminal-selection, color-mix(in srgb, var(--_terminal-cursor) 30%, transparent));
   position: relative;
   overflow: hidden;
-  background: var(--terminal-background);
-  color: var(--terminal-foreground);
+  background: var(--_terminal-background);
+  color: var(--_terminal-foreground);
 }
-.dark .computer-terminal,
-.computer-terminal.dark {
-  --terminal-background: var(--background, #0b0b0c);
-  --terminal-foreground: var(--foreground, #e6e6e6);
+:where(.dark) :where(.computer-terminal),
+:where(.computer-terminal.dark) {
+  --_terminal-background: var(--terminal-background, var(--background, #0b0b0c));
+  --_terminal-foreground: var(--terminal-foreground, var(--foreground, #e6e6e6));
 }
 
 /* xterm.js draws in colours it is given, not in CSS, so the Terminal reads them off this element, where the browser
    has resolved var(), light-dark() and the cascade. A change to any starts its transition, which tells the Terminal
-   to read them again: a skin, a mode or a class changed anywhere above. */
+   to read them again: a skin, a mode, a stylesheet or a media query changed. */
 .computer-terminal-colors {
   position: absolute;
   width: 0;
   height: 0;
   visibility: hidden;
   pointer-events: none;
-  color: var(--terminal-foreground);
-  background-color: var(--terminal-background);
-  border-top: 0 solid var(--terminal-cursor);
-  border-bottom: 0 solid var(--terminal-selection);
+  color: var(--_terminal-foreground);
+  background-color: var(--_terminal-background);
+  border-top: 0 solid var(--_terminal-cursor);
+  border-bottom: 0 solid var(--_terminal-selection);
   transition: color 1ms, background-color 1ms, border-color 1ms !important;
 }
 
-.computer-terminal-closed {
+:where(.computer-terminal-closed) {
   position: absolute;
   right: 12px;
   bottom: 12px;
@@ -44,10 +45,10 @@
   align-items: center;
   font: 13px system-ui, sans-serif;
 }
-.computer-terminal-closed > span {
+:where(.computer-terminal-closed > span) {
   opacity: 0.7;
 }
-.computer-terminal-closed > button {
+:where(.computer-terminal-closed > button) {
   font: inherit;
   padding: 4px 10px;
   border-radius: 6px;
