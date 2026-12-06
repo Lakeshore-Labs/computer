@@ -14,15 +14,19 @@ export type TerminalProps = {
   theme?: ITheme
 }
 
-// The colours its CSS gives the Terminal, as terminal.css's probe holds them.
-function colorsOf(probe: HTMLElement): ITheme {
+// The colours its CSS gives the Terminal, as terminal.css's probe holds them: background, text, cursor, selection.
+function cssOf(probe: HTMLElement): string[] {
   const s = getComputedStyle(probe)
+  return [s.backgroundColor, s.color, s.borderTopColor, s.borderBottomColor]
+}
+
+function themeOf([background, foreground, cursor, selection]: string[]): ITheme {
   return {
-    background: rgba(s.backgroundColor),
-    foreground: rgba(s.color),
-    cursor: rgba(s.borderTopColor),
-    cursorAccent: rgba(s.backgroundColor),
-    selectionBackground: rgba(s.borderBottomColor),
+    background: rgba(background),
+    foreground: rgba(foreground),
+    cursor: rgba(cursor),
+    cursorAccent: rgba(background),
+    selectionBackground: rgba(selection),
   }
 }
 
@@ -60,27 +64,29 @@ export function Terminal({ url, className, onCommandEnd, theme: given }: Termina
     const element = probe.current
     const root = element?.parentElement
     if (!element || !root) return
-    // Several properties change at once, and the signals below overlap, so a read is kept only when it differs.
-    const read = () =>
-      setCss((was) => {
-        const now = colorsOf(element)
-        return JSON.stringify(now) === JSON.stringify(was) ? was : now
-      })
+    // The signals below overlap, and some fire on every frame of a drag, so the colours are converted, and the
+    // terminal drawn again, only when the browser's own differ.
+    let was = ""
+    const read = () => {
+      const now = cssOf(element)
+      if (now.join() === was) return
+      was = now.join()
+      setCss(themeOf(now))
+    }
     read()
     // The probe's transition ends on any change of its colours, read then and not as it starts, when it still holds
     // the old ones.
     element.addEventListener("transitionend", read)
     // No transition runs where a host turns transitions off, or for a change made while the terminal was not shown:
-    // a class or style changed above it, and its being shown again, are read too.
+    // any attribute changed above it (a class, a style, a data-theme), and its being shown again, are read too.
     const changed = new MutationObserver(read)
-    for (let e: Element | null = root.parentElement; e; e = e.parentElement)
-      changed.observe(e, { attributes: true, attributeFilter: ["class", "style"] })
-    const shown = new ResizeObserver(read)
-    shown.observe(root)
+    for (let e: Element | null = root.parentElement; e; e = e.parentElement) changed.observe(e, { attributes: true })
+    const sized = new ResizeObserver(read)
+    sized.observe(root)
     return () => {
       element.removeEventListener("transitionend", read)
       changed.disconnect()
-      shown.disconnect()
+      sized.disconnect()
     }
   }, [])
   const colors = useMemo(() => ({ ...css, ...given }), [css, given])
